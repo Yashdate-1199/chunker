@@ -1,4 +1,4 @@
-use std::fs::File;
+use std::fs::{File, Metadata};
 use std::io::{Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -51,6 +51,26 @@ pub fn split_file<F>(
 where
     F: FnMut(ProgressEvent),
 {
+    split_file_with_io(
+        input_path,
+        output_dir,
+        chunk_size,
+        cancel_token,
+        on_progress,
+        |path| File::open(path),
+        File::metadata,
+    )
+}
+
+fn split_file_with_io(
+    input_path: &Path,
+    output_dir: &Path,
+    chunk_size: u64,
+    cancel_token: Option<&Arc<AtomicBool>>,
+    on_progress: impl FnMut(ProgressEvent),
+    open: impl FnOnce(&Path) -> std::io::Result<File>,
+    inspect: impl FnOnce(&File) -> std::io::Result<Metadata>,
+) -> Result<SplitSummary, ChunkerError> {
     if chunk_size < MIN_CHUNK_SIZE {
         return Err(ChunkerError::InvalidArgument(format!(
             "chunk size {chunk_size} is below MIN_CHUNK_SIZE ({MIN_CHUNK_SIZE})"
@@ -58,13 +78,31 @@ where
     }
 
     let original_filename = extract_filename(input_path)?;
-    let mut file = File::open(input_path)?;
-    let expected_size = file.metadata()?.len();
+    if is_cancelled(cancel_token) {
+        return Err(ChunkerError::Cancelled);
+    }
+
+    let not_regular = || {
+        ChunkerError::InvalidArgument(format!(
+            "Split input must be a regular file: {}",
+            input_path.display()
+        ))
+    };
+    if !std::fs::metadata(input_path)?.is_file() {
+        return Err(not_regular());
+    }
+
+    // The opened file can differ from the path target we just checked.
+    let mut file = open(input_path)?;
+    let metadata = inspect(&file)?;
+    if !metadata.is_file() {
+        return Err(not_regular());
+    }
 
     split_with_reader_unstable(
         &mut file,
         &original_filename,
-        expected_size,
+        metadata.len(),
         chunk_size,
         BUFFER_SIZE,
         output_dir,
@@ -534,6 +572,129 @@ mod tests {
     use crate::merge::merge_bundle;
     use crate::verify::verify_bundle;
     use std::io::Cursor;
+
+    fn assert_non_file_refused(input: &Path, output: &Path, expected_calls: usize) {
+        let mut opens = 0;
+        let mut inspections = 0;
+        let mut progress = 0;
+        let result = split_file_with_io(
+            input,
+            output,
+            MIN_CHUNK_SIZE,
+            None,
+            |_| progress += 1,
+            |path| {
+                opens += 1;
+                assert!(opens <= expected_calls, "unexpected input open");
+                assert_eq!(path.as_os_str(), input.as_os_str());
+                File::open(path)
+            },
+            |file| {
+                inspections += 1;
+                assert!(inspections <= expected_calls, "unexpected file inspection");
+                assert!(file.metadata()?.is_file());
+                // Simulate a different object at open without a live path swap.
+                std::fs::metadata(input.parent().unwrap())
+            },
+        );
+        assert_eq!(opens, expected_calls);
+        assert_eq!(inspections, expected_calls);
+        let err = result.unwrap_err();
+        let expected = format!("Split input must be a regular file: {}", input.display());
+        assert!(
+            matches!(&err, ChunkerError::InvalidArgument(s) if s == &expected),
+            "got {err:?}"
+        );
+        assert_eq!(err.to_string(), format!("Invalid argument: {expected}"));
+        assert_eq!(progress, 0);
+        assert!(!output.try_exists().unwrap());
+    }
+
+    #[test]
+    fn test_split_rejects_directory_before_open() {
+        let temp = tempfile::tempdir().unwrap();
+        let input = temp.path().join("folder.bin");
+        std::fs::create_dir(&input).unwrap();
+        assert_non_file_refused(&input, &temp.path().join("out"), 0);
+    }
+
+    #[test]
+    fn test_split_rejects_directory_metadata_after_open() {
+        let temp = tempfile::tempdir().unwrap();
+        let input = temp.path().join("file.bin");
+        std::fs::write(&input, b"data").unwrap();
+        assert_non_file_refused(&input, &temp.path().join("out"), 1);
+    }
+
+    #[test]
+    fn test_split_uses_opened_file_size() {
+        let temp = tempfile::tempdir().unwrap();
+        let input = temp.path().join("source.bin");
+        let opened = temp.path().join("opened.bin");
+        std::fs::write(&input, b"x").unwrap();
+        std::fs::write(&opened, b"longer").unwrap();
+        let summary = split_file_with_io(
+            &input,
+            temp.path(),
+            MIN_CHUNK_SIZE,
+            None,
+            |event| assert_eq!(event.total_bytes, 6),
+            |_| File::open(&opened),
+            File::metadata,
+        )
+        .unwrap();
+        let manifest = crate::load_manifest(&summary.bundle_path).unwrap();
+        assert_eq!(manifest.original_file.size_bytes, 6);
+        assert_eq!(
+            manifest.original_file.blake3,
+            blake3::hash(b"longer").to_hex().as_str()
+        );
+    }
+
+    #[test]
+    fn test_split_propagates_open_and_inspection_errors() {
+        let temp = tempfile::tempdir().unwrap();
+        let input = temp.path().join("file.bin");
+        let missing = temp.path().join("missing.bin");
+        let output = temp.path().join("out");
+        std::fs::write(&input, b"data").unwrap();
+        for fail_open in [true, false] {
+            let expected = if fail_open {
+                File::open(&missing).unwrap_err()
+            } else {
+                std::fs::metadata(&missing).unwrap_err()
+            };
+            let mut opens = 0;
+            let mut inspections = 0;
+            let mut progress = 0;
+            let err = split_file_with_io(
+                &input,
+                &output,
+                MIN_CHUNK_SIZE,
+                None,
+                |_| progress += 1,
+                |path| {
+                    opens += 1;
+                    File::open(if fail_open { &missing } else { path })
+                },
+                |_| {
+                    inspections += 1;
+                    std::fs::metadata(&missing)
+                },
+            )
+            .unwrap_err();
+            assert_eq!(opens, 1);
+            assert_eq!(inspections, usize::from(!fail_open));
+            let ChunkerError::Io(actual) = &err else {
+                panic!("expected I/O error, got {err:?}");
+            };
+            assert_eq!(actual.kind(), expected.kind());
+            assert_eq!(actual.raw_os_error(), expected.raw_os_error());
+            assert_eq!(err.to_string(), format!("I/O error: {expected}"));
+            assert_eq!(progress, 0);
+            assert!(!output.try_exists().unwrap());
+        }
+    }
 
     struct ZeroIoPanicReader;
 

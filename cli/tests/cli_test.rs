@@ -88,6 +88,29 @@ fn test_cli_split_default_folder_and_size() {
 }
 
 #[test]
+fn test_cli_split_rejects_directory() {
+    let temp = tempfile::tempdir().unwrap();
+    let input = Path::new(".").join("folder.bin");
+    std::fs::create_dir(temp.path().join(&input)).unwrap();
+    let output = chunker_bin()
+        .current_dir(temp.path())
+        .arg("split")
+        .arg(&input)
+        .args(["--output", "out"])
+        .output()
+        .unwrap();
+
+    let expected = format!(
+        "error: Invalid argument: Split input must be a regular file: {}\n",
+        input.display()
+    );
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    assert!(output.stdout.is_empty());
+    assert_eq!(output.stderr, expected.as_bytes());
+    assert!(!temp.path().join("out").try_exists().unwrap());
+}
+
+#[test]
 fn test_cli_missing_input_split() {
     let temp = tempfile::tempdir().unwrap();
     let missing_path = temp.path().join("non_existent_file.bin");
