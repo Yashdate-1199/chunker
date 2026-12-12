@@ -2,14 +2,14 @@ mod common;
 
 use std::collections::BTreeMap;
 use std::fs::File;
-use std::io::{Cursor, ErrorKind, Read};
+use std::io::{Cursor, ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use chunker_core::MIN_CHUNK_SIZE;
 use chunker_core::error::ChunkerError;
-use chunker_core::manifest::{ChunkInfo, Manifest, OriginalFileInfo};
+use chunker_core::manifest::{ChunkInfo, Manifest, OriginalFileInfo, load_manifest};
 use chunker_core::progress::OperationKind;
 use chunker_core::split::split_file;
 use chunker_core::verify::{verify_bundle, verify_with_opener_unstable};
@@ -71,6 +71,178 @@ fn snapshot_bundle(bundle_dir: &Path) -> BTreeMap<String, EntryType> {
         map.insert(name, entry_type);
     }
     map
+}
+
+fn assert_folder_verifies(folder: &Path, data: &[u8]) {
+    let mut processed = 0;
+    verify_bundle(folder, None, |event| processed = event.bytes_processed)
+        .unwrap_or_else(|err| panic!("expected folder {folder:?} to verify, got {err:?}"));
+    assert_eq!(processed, data.len() as u64);
+}
+
+fn valid_manifest_file(dir: &Path, data: &[u8]) -> PathBuf {
+    let bundle = create_test_bundle(dir, "source.bin", data, MIN_CHUNK_SIZE);
+    assert_folder_verifies(&bundle, data);
+    let path = bundle.join("manifest.json");
+    let manifest = load_manifest(&path).unwrap();
+    assert_eq!(manifest.original_file.size_bytes, data.len() as u64);
+    path
+}
+
+fn assert_direct_file_rejected(path: &Path) {
+    let parent = path.parent().unwrap();
+    let before = snapshot_bundle(parent);
+    let mut events = 0;
+    let result = verify_bundle(path, None, |_| events += 1);
+    let Err(ChunkerError::InvalidArgument(ref message)) = result else {
+        panic!("expected InvalidArgument for {path:?}, got {result:?}");
+    };
+    let expected = format!("Bundle path must be a directory: {}", path.display());
+    assert_eq!(message, &expected);
+    assert_eq!(
+        result.unwrap_err().to_string(),
+        format!("Invalid argument: {expected}")
+    );
+    assert_eq!(events, 0);
+    assert_eq!(snapshot_bundle(parent), before);
+}
+
+#[test]
+fn test_verify_rejects_direct_empty_manifest() {
+    let temp = common::make_temp_dir();
+    let path = valid_manifest_file(temp.path(), b"");
+    assert_direct_file_rejected(&path);
+}
+
+#[test]
+fn test_verify_rejects_direct_nonempty_manifest() {
+    let temp = common::make_temp_dir();
+    let path = valid_manifest_file(temp.path(), b"one chunk");
+    assert_direct_file_rejected(&path);
+}
+
+#[test]
+fn test_verify_rejects_alternate_manifest_file() {
+    let temp = common::make_temp_dir();
+    let original = valid_manifest_file(temp.path(), b"");
+    let copy = original.with_file_name("alternate.json");
+    std::fs::copy(&original, &copy).unwrap();
+    assert_eq!(
+        load_manifest(&copy).unwrap(),
+        load_manifest(&original).unwrap()
+    );
+    assert_direct_file_rejected(&copy);
+}
+
+#[test]
+fn test_verify_rejects_malformed_file_before_parsing() {
+    let temp = common::make_temp_dir();
+    let path = temp.path().join(".").join("malformed.json");
+    std::fs::write(&path, b"not JSON").unwrap();
+    assert_direct_file_rejected(&path);
+}
+
+#[test]
+fn test_verify_cancelled_before_file_check() {
+    let temp = common::make_temp_dir();
+    let path = valid_manifest_file(temp.path(), b"one chunk");
+    let before = snapshot_bundle(path.parent().unwrap());
+    let cancelled = Arc::new(AtomicBool::new(true));
+    let mut events = 0;
+    let err = verify_bundle(&path, Some(&cancelled), |_| events += 1).unwrap_err();
+    assert!(
+        matches!(err, ChunkerError::Cancelled),
+        "expected Cancelled, got {err:?}"
+    );
+    assert_eq!(err.to_string(), "Operation cancelled by user");
+    assert_eq!(events, 0);
+    assert_eq!(snapshot_bundle(path.parent().unwrap()), before);
+}
+
+fn assert_verify_io_error(path: &Path, expected: std::io::Error) {
+    let mut events = 0;
+    let err = verify_bundle(path, None, |_| events += 1).unwrap_err();
+    let ChunkerError::Io(ref actual) = err else {
+        panic!("expected Io for {path:?}, got {err:?}");
+    };
+    assert_eq!(actual.kind(), expected.kind());
+    assert_eq!(actual.raw_os_error(), expected.raw_os_error());
+    assert_eq!(err.to_string(), format!("I/O error: {expected}"));
+    assert_eq!(events, 0);
+}
+
+#[test]
+fn test_verify_missing_bundle_path() {
+    let temp = common::make_temp_dir();
+    let path = temp.path().join("missing.chunks");
+    let expected = File::open(path.join("manifest.json")).unwrap_err();
+    assert_eq!(expected.kind(), ErrorKind::NotFound);
+    assert_verify_io_error(&path, expected);
+}
+
+#[test]
+fn test_verify_preserves_metadata_error() {
+    let temp = common::make_temp_dir();
+    let path = temp.path().join("invalid\0path");
+    let expected = std::fs::metadata(&path).unwrap_err();
+    assert_ne!(expected.kind(), ErrorKind::NotFound);
+    assert_verify_io_error(&path, expected);
+}
+
+#[test]
+fn test_verify_folder_named_manifest_json() {
+    let temp = common::make_temp_dir();
+    let data = b"one chunk";
+    let bundle = create_test_bundle(temp.path(), "source.bin", data, MIN_CHUNK_SIZE);
+    let renamed = temp.path().join("manifest.json");
+    std::fs::rename(bundle, &renamed).unwrap();
+    let before = snapshot_bundle(&renamed);
+    assert_folder_verifies(&renamed, data);
+    assert_eq!(snapshot_bundle(&renamed), before);
+}
+
+fn verify_from_bundle(test_name: &str, path: &Path) {
+    const CHILD: &str = "CHUNKER_VERIFY_FOLDER_CHILD";
+    let marker = format!("{test_name}: child completed");
+    let data = b"one chunk";
+    if let Some(child) = std::env::var_os(CHILD) {
+        assert_eq!(child, test_name);
+        assert_folder_verifies(path, data);
+        writeln!(std::io::stderr().lock(), "{marker}").unwrap();
+        return;
+    }
+
+    let temp = common::make_temp_dir();
+    let bundle = create_test_bundle(temp.path(), "source.bin", data, MIN_CHUNK_SIZE);
+    let before = snapshot_bundle(&bundle);
+    let child = std::process::Command::new(std::env::current_exe().unwrap())
+        .current_dir(&bundle)
+        .env(CHILD, test_name)
+        .args(["--exact", test_name, "--nocapture"])
+        .output()
+        .expect("spawn Verify child in bundle folder");
+    let stderr = String::from_utf8_lossy(&child.stderr);
+    assert!(
+        child.status.success(),
+        "{test_name}: child failed ({}):\n{}\n{stderr}",
+        child.status,
+        String::from_utf8_lossy(&child.stdout)
+    );
+    assert!(
+        stderr.lines().any(|line| line == marker),
+        "missing {marker}: {stderr}"
+    );
+    assert_eq!(snapshot_bundle(&bundle), before);
+}
+
+#[test]
+fn test_verify_empty_path_from_bundle() {
+    verify_from_bundle("test_verify_empty_path_from_bundle", Path::new(""));
+}
+
+#[test]
+fn test_verify_dot_from_bundle() {
+    verify_from_bundle("test_verify_dot_from_bundle", Path::new("."));
 }
 
 #[test]

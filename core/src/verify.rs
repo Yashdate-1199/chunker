@@ -11,6 +11,9 @@ use crate::stream::{is_cancelled, read_retrying_unstable};
 
 /// Verifies a chunk bundle against its manifest on disk.
 ///
+/// Pass the bundle folder, even when the original file is empty. To inspect
+/// a manifest file directly without verifying the bundle, use [`load_manifest`].
+///
 /// Loads and validates the manifest, then verifies each chunk's size and BLAKE3 hash,
 /// and computes the overall master hash against the original file's hash in the manifest.
 pub fn verify_bundle<F>(
@@ -24,6 +27,21 @@ where
     // Check cancellation at entry before loading manifest
     if is_cancelled(cancel_token) {
         return Err(ChunkerError::Cancelled);
+    }
+
+    match std::fs::metadata(bundle) {
+        Ok(meta) => {
+            if !meta.is_dir() {
+                return Err(ChunkerError::InvalidArgument(format!(
+                    "Bundle path must be a directory: {}",
+                    bundle.display()
+                )));
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            // Let the manifest loader handle missing paths and the empty path.
+        }
+        Err(e) => return Err(ChunkerError::Io(e)),
     }
 
     let manifest = load_manifest(bundle)?;
