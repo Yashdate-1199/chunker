@@ -4663,6 +4663,118 @@ fn test_wrapper_default_output_empty_core_path_from_bundle() {
     assert_eq!(read_fixture(&src_path), data);
 }
 
+enum EmptyBundleOutput {
+    Omitted,
+    Explicit,
+    Member(&'static str),
+}
+
+fn run_forced_empty_bundle_case(test_name: &str, output: EmptyBundleOutput) {
+    const CHILD: &str = "CHUNKER_FORCE_EMPTY_CHILD";
+    const DEST: &str = "CHUNKER_FORCE_EMPTY_DEST";
+    let marker = format!("{test_name}: child completed");
+    if let Some(child) = std::env::var_os(CHILD) {
+        assert_eq!(child, test_name);
+        let dest = PathBuf::from(std::env::var_os(DEST).unwrap());
+        let arg = match output {
+            EmptyBundleOutput::Omitted => None,
+            _ => Some(dest.as_path()),
+        };
+        let mut events = 0;
+        let result = merge_bundle(Path::new(""), arg, true, None, |_| events += 1);
+        if matches!(output, EmptyBundleOutput::Member(_)) {
+            assert_bundle_member_refusal(result, &dest);
+            assert_eq!(events, 0);
+        } else {
+            let returned = result.expect("forced merge from an empty bundle path must succeed");
+            assert_eq!(returned.as_os_str(), dest.as_os_str());
+        }
+        write_stderr_marker(&marker);
+        return;
+    }
+
+    let temp = common::make_temp_dir();
+    let parent = temp.path().join("bundle_parent");
+    let data = b"original bytes for forced merge";
+    let original = "part-0000.chk";
+    let (_, bundle) = create_staged_bundle(
+        &temp.path().join("staging"),
+        &parent,
+        original,
+        data,
+        1024 * 1024,
+    );
+    let dest = match output {
+        EmptyBundleOutput::Omitted => std::fs::canonicalize(&parent).unwrap().join(original),
+        EmptyBundleOutput::Explicit => parent.join(".").join("restored.bin"),
+        EmptyBundleOutput::Member(name) => bundle.join(name),
+    };
+    if !matches!(output, EmptyBundleOutput::Member(_)) {
+        std::fs::write(&dest, b"stale destination").unwrap();
+    }
+    let before = snapshot_dir_entries(&bundle);
+    let child = std::process::Command::new(std::env::current_exe().unwrap())
+        .current_dir(&bundle)
+        .env(CHILD, test_name)
+        .env(DEST, &dest)
+        .args(["--exact", test_name, "--nocapture"])
+        .output()
+        .expect("spawn forced empty-bundle child");
+    let stderr = String::from_utf8_lossy(&child.stderr);
+    assert!(
+        child.status.success(),
+        "{test_name}: child failed ({}):\n{}\n{stderr}",
+        child.status,
+        String::from_utf8_lossy(&child.stdout)
+    );
+    assert!(
+        stderr.lines().any(|line| line == marker),
+        "missing {marker}: {stderr}"
+    );
+    if !matches!(output, EmptyBundleOutput::Member(_)) {
+        assert_eq!(read_fixture(&dest), data);
+    }
+    assert_eq!(snapshot_dir_entries(&bundle), before);
+    assert_eq!(
+        std::fs::symlink_metadata(make_tmp_path(&dest))
+            .unwrap_err()
+            .kind(),
+        ErrorKind::NotFound
+    );
+}
+
+#[test]
+fn test_wrapper_force_empty_bundle_omitted_output() {
+    run_forced_empty_bundle_case(
+        "test_wrapper_force_empty_bundle_omitted_output",
+        EmptyBundleOutput::Omitted,
+    );
+}
+
+#[test]
+fn test_wrapper_force_empty_bundle_explicit_output() {
+    run_forced_empty_bundle_case(
+        "test_wrapper_force_empty_bundle_explicit_output",
+        EmptyBundleOutput::Explicit,
+    );
+}
+
+#[test]
+fn test_wrapper_force_empty_bundle_refuses_manifest() {
+    run_forced_empty_bundle_case(
+        "test_wrapper_force_empty_bundle_refuses_manifest",
+        EmptyBundleOutput::Member("manifest.json"),
+    );
+}
+
+#[test]
+fn test_wrapper_force_empty_bundle_refuses_chunk() {
+    run_forced_empty_bundle_case(
+        "test_wrapper_force_empty_bundle_refuses_chunk",
+        EmptyBundleOutput::Member("part-0000.chk"),
+    );
+}
+
 fn run_spelling_control_child_case(
     test_name: &str,
     child_cwd: &Path,
