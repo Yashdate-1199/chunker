@@ -1,6 +1,7 @@
 mod common;
 
 use std::io::{Cursor, ErrorKind, Read, Seek};
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -33,18 +34,215 @@ fn test_public_sub_minimum_chunk_size_rejected() {
     assert!(matches!(res_zero, Err(ChunkerError::InvalidArgument(_))));
 }
 
+fn rejected_split(input: &Path, output: &Path, size: u64, cancelled: bool) -> ChunkerError {
+    let token = Arc::new(AtomicBool::new(cancelled));
+    let snapshot = || {
+        output
+            .try_exists()
+            .unwrap()
+            .then(|| snapshot_bundle_dir(output))
+    };
+    let before = snapshot();
+    let mut progress = 0;
+    let err = split_file(input, output, size, Some(&token), |_| progress += 1).unwrap_err();
+    assert_eq!(progress, 0);
+    assert_eq!(snapshot(), before);
+    err
+}
+
+fn assert_cancelled(err: ChunkerError) {
+    assert!(matches!(err, ChunkerError::Cancelled), "got {err:?}");
+    assert_eq!(err.to_string(), "Operation cancelled by user");
+}
+
+#[test]
+fn test_public_precancelled_missing_input() {
+    let temp = common::make_temp_dir();
+    let missing = temp.path().join("missing.bin");
+    let output = temp.path().join("out");
+    assert_cancelled(rejected_split(&missing, &output, MIN_CHUNK_SIZE, true));
+}
+
 #[test]
 fn test_public_missing_input_file() {
     let temp = common::make_temp_dir();
-    let missing_path = temp.path().join("does_not_exist.bin");
+    let missing = temp.path().join("missing.bin");
+    let expected = std::fs::metadata(&missing).unwrap_err();
+    assert_eq!(expected.kind(), ErrorKind::NotFound);
 
-    let res = split_file(&missing_path, temp.path(), MIN_CHUNK_SIZE, None, |_| {});
-    match res {
-        Err(ChunkerError::Io(err)) => {
-            assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+    let err = rejected_split(&missing, &temp.path().join("out"), MIN_CHUNK_SIZE, false);
+    let ChunkerError::Io(actual) = &err else {
+        panic!("expected missing input I/O error, got {err:?}");
+    };
+    assert_eq!(actual.kind(), expected.kind());
+    assert_eq!(actual.raw_os_error(), expected.raw_os_error());
+    assert_eq!(err.to_string(), format!("I/O error: {expected}"));
+}
+
+#[test]
+fn test_public_bad_size_precedes_unsafe_name_and_cancellation() {
+    let temp = common::make_temp_dir();
+    let input = temp.path().join("bad?.bin");
+    let err = rejected_split(&input, &temp.path().join("out"), MIN_CHUNK_SIZE - 1, true);
+    let expected = "chunk size 1048575 is below MIN_CHUNK_SIZE (1048576)";
+    assert!(
+        matches!(&err, ChunkerError::InvalidArgument(s) if s == expected),
+        "got {err:?}"
+    );
+    assert_eq!(err.to_string(), format!("Invalid argument: {expected}"));
+}
+
+#[test]
+fn test_public_unsafe_name_precedes_cancellation() {
+    let temp = common::make_temp_dir();
+    let input = temp.path().join("bad?.bin");
+    let err = rejected_split(&input, &temp.path().join("out"), MIN_CHUNK_SIZE, true);
+    let expected = "Filename 'bad?.bin' contains illegal or control characters";
+    assert!(
+        matches!(&err, ChunkerError::InvalidFilename(s) if s == expected),
+        "got {err:?}"
+    );
+    assert_eq!(
+        err.to_string(),
+        format!("Invalid or unsafe filename: {expected}")
+    );
+}
+
+fn seed_split_bundle(source: &Path, output: &Path) -> std::path::PathBuf {
+    let payload = common::seeded_bytes(42, MIN_CHUNK_SIZE as usize + 17);
+    std::fs::write(source, payload).unwrap();
+    let bundle = split_file(source, output, MIN_CHUNK_SIZE, None, |_| {})
+        .unwrap()
+        .bundle_path;
+    assert_eq!(bundle, output.join("sample.bin.chunks"));
+    assert_eq!(load_manifest(&bundle).unwrap().total_chunks, 2);
+    chunker_core::verify_bundle(&bundle, None, |_| {}).unwrap();
+    std::fs::write(bundle.join("manifest.json.tmp"), b"stale manifest").unwrap();
+    std::fs::write(bundle.join("part-0000.chk.tmp"), b"stale chunk").unwrap();
+    std::fs::write(bundle.join("part-9999.chk"), b"extra chunk").unwrap();
+    std::fs::write(bundle.join("notes.txt"), b"unrelated").unwrap();
+    bundle
+}
+
+#[test]
+fn test_public_precancelled_preserves_bundle() {
+    let temp = common::make_temp_dir();
+    let source = temp.path().join("sample.bin");
+    let output = temp.path().join("out");
+    let bundle = seed_split_bundle(&source, &output);
+    let before = snapshot_bundle_dir(&bundle);
+
+    assert_cancelled(rejected_split(&source, &output, MIN_CHUNK_SIZE, true));
+    assert!(
+        snapshot_bundle_dir(&bundle) == before,
+        "bundle changed on cancellation"
+    );
+    chunker_core::verify_bundle(&bundle, None, |_| {}).unwrap();
+    assert_cancelled(rejected_split(
+        &source,
+        &temp.path().join("absent"),
+        MIN_CHUNK_SIZE,
+        true,
+    ));
+}
+
+fn assert_directory_refused(input: &Path, output: &Path) {
+    let err = rejected_split(input, output, MIN_CHUNK_SIZE, false);
+    let expected = format!("Split input must be a regular file: {}", input.display());
+    assert!(
+        matches!(&err, ChunkerError::InvalidArgument(s) if s == &expected),
+        "got {err:?}"
+    );
+    assert_eq!(err.to_string(), format!("Invalid argument: {expected}"));
+}
+
+#[test]
+fn test_public_directory_preserves_bundle() {
+    let temp = common::make_temp_dir();
+    let output = temp.path().join("out");
+    let bundle = seed_split_bundle(&temp.path().join("sample.bin"), &output);
+    let before = snapshot_bundle_dir(&bundle);
+    let directory = temp.path().join("other").join(".").join("sample.bin");
+    std::fs::create_dir_all(&directory).unwrap();
+
+    assert_directory_refused(&directory, &output);
+    assert!(
+        snapshot_bundle_dir(&bundle) == before,
+        "bundle changed on directory refusal"
+    );
+    chunker_core::verify_bundle(&bundle, None, |_| {}).unwrap();
+    assert_directory_refused(&directory, &temp.path().join("absent"));
+}
+
+#[cfg(any(unix, windows))]
+fn created_link(result: std::io::Result<()>, link: &Path) -> bool {
+    match result {
+        Ok(()) => {
+            assert!(link.symlink_metadata().unwrap().is_symlink());
+            true
         }
-        other => panic!("expected ChunkerError::Io(NotFound), got {other:?}"),
+        Err(err)
+            if err.kind() == ErrorKind::Unsupported
+                || (cfg!(windows) && err.raw_os_error() == Some(1314)) =>
+        {
+            use std::io::Write;
+            writeln!(
+                std::io::stderr().lock(),
+                "skipped link {}: {err}",
+                link.display()
+            )
+            .unwrap();
+            false
+        }
+        Err(err) => panic!("could not create link {}: {err}", link.display()),
     }
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn test_public_split_follows_file_link() {
+    let temp = common::make_temp_dir();
+    let target = temp.path().join("target.bin");
+    let link = temp.path().join("alias.bin");
+    std::fs::write(&target, b"linked data").unwrap();
+    #[cfg(unix)]
+    let result = std::os::unix::fs::symlink(&target, &link);
+    #[cfg(windows)]
+    let result = std::os::windows::fs::symlink_file(&target, &link);
+    if !created_link(result, &link) {
+        return;
+    }
+    assert!(link.metadata().unwrap().is_file());
+
+    let bundle = split_file(&link, temp.path(), MIN_CHUNK_SIZE, None, |_| {})
+        .unwrap()
+        .bundle_path;
+    assert_eq!(bundle, temp.path().join("alias.bin.chunks"));
+    let manifest = load_manifest(&bundle).unwrap();
+    assert_eq!(manifest.original_file.name, "alias.bin");
+    assert_eq!(
+        manifest.original_file.blake3,
+        blake3::hash(b"linked data").to_hex().as_str()
+    );
+    chunker_core::verify_bundle(&bundle, None, |_| {}).unwrap();
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn test_public_split_rejects_directory_link() {
+    let temp = common::make_temp_dir();
+    let target = temp.path().join("folder");
+    let link = temp.path().join("alias.bin");
+    std::fs::create_dir(&target).unwrap();
+    #[cfg(unix)]
+    let result = std::os::unix::fs::symlink(&target, &link);
+    #[cfg(windows)]
+    let result = std::os::windows::fs::symlink_dir(&target, &link);
+    if !created_link(result, &link) {
+        return;
+    }
+    assert!(link.metadata().unwrap().is_dir());
+    assert_directory_refused(&link, &temp.path().join("out"));
 }
 
 #[test]
