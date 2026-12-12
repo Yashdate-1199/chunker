@@ -717,3 +717,104 @@ fn test_cli_merge_bare_relative_output_file() {
     );
     assert_eq!(read_file_bytes(&work_dir.join("out.bin")), orig_data);
 }
+
+#[cfg(windows)]
+fn windows_drive_letter_for_fixture(path: &Path) -> char {
+    let canon = std::fs::canonicalize(path).expect("canonicalize Windows fixture path");
+    match canon.components().next() {
+        Some(std::path::Component::Prefix(prefix)) => match prefix.kind() {
+            std::path::Prefix::Disk(drive) | std::path::Prefix::VerbatimDisk(drive) => {
+                drive as char
+            }
+            other => panic!(
+                "fixture {} is not local drive-backed: {other:?}",
+                path.display()
+            ),
+        },
+        other => panic!(
+            "unexpected canonical prefix for fixture {}: {other:?}",
+            path.display()
+        ),
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn test_cli_merge_windows_bare_drive_relative_from_bundle() {
+    for (suffix_label, dot_suffix) in [("drive_colon", ""), ("drive_colon_dot", ".")] {
+        let temp = tempfile::tempdir().unwrap();
+        let staging = temp.path().join("src_staging");
+        let bundle_parent = temp.path().join("bundle_parent");
+        std::fs::create_dir_all(&staging).unwrap();
+        std::fs::create_dir_all(&bundle_parent).unwrap();
+
+        let filename = format!("cli_{suffix_label}.bin");
+        let orig_data = format!("cli merge windows bare drive-relative {suffix_label} payload");
+        let src_path = staging.join(&filename);
+        std::fs::write(&src_path, orig_data.as_bytes()).unwrap();
+
+        let split_res = chunker_bin()
+            .args([
+                "split",
+                src_path.to_str().unwrap(),
+                "--output",
+                bundle_parent.to_str().unwrap(),
+                "--chunk-size",
+                "1",
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(split_res.status.code(), Some(0));
+
+        let bundle = bundle_parent.join(format!("{filename}.chunks"));
+        let drive_letter = windows_drive_letter_for_fixture(&bundle);
+        let bundle_arg = format!("{drive_letter}:{dot_suffix}");
+
+        let expected_dest = bundle_parent.join(&filename);
+        assert_eq!(
+            std::fs::symlink_metadata(&expected_dest)
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::NotFound
+        );
+        let pre_bundle = snapshot_cli_dir_entries(&bundle);
+
+        let merge_res = chunker_bin()
+            .current_dir(&bundle)
+            .args(["merge", &bundle_arg])
+            .output()
+            .unwrap();
+
+        let expected_canon_dest = std::fs::canonicalize(&bundle_parent)
+            .unwrap()
+            .join(&filename);
+        assert_eq!(
+            merge_res.status.code(),
+            Some(0),
+            "merge `{bundle_arg}` failed; stderr: {}",
+            String::from_utf8_lossy(&merge_res.stderr)
+        );
+        assert!(
+            merge_res.stderr.is_empty(),
+            "expected empty stderr for `{bundle_arg}`, got: {}",
+            String::from_utf8_lossy(&merge_res.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&merge_res.stdout),
+            format!("Merged file: {}\n", expected_canon_dest.display()),
+            "wrong stdout destination for `{bundle_arg}`"
+        );
+        assert!(
+            expected_dest.is_file(),
+            "expected sibling output missing for `{bundle_arg}` at {}",
+            expected_dest.display()
+        );
+        assert_eq!(read_file_bytes(&expected_dest), orig_data.as_bytes());
+        assert_eq!(
+            snapshot_cli_dir_entries(&bundle),
+            pre_bundle,
+            "bundle directory modified (output written inside bundle?) for `{bundle_arg}`"
+        );
+        assert_eq!(read_file_bytes(&src_path), orig_data.as_bytes());
+    }
+}

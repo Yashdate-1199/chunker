@@ -5055,3 +5055,142 @@ fn test_wrapper_default_output_dot_force_overwrites_sibling_not_member() {
     assert_eq!(snapshot_dir_entries(&bundle), pre_bundle);
     write_stderr_marker(&format!("{TEST_NAME}: completed"));
 }
+
+#[cfg(windows)]
+fn derive_windows_drive_letter(path: &Path) -> char {
+    let canon = std::fs::canonicalize(path).expect("canonicalize Windows fixture path");
+    match canon.components().next() {
+        Some(std::path::Component::Prefix(prefix)) => match prefix.kind() {
+            std::path::Prefix::Disk(drive) | std::path::Prefix::VerbatimDisk(drive) => {
+                drive as char
+            }
+            other => panic!(
+                "fixture {} is not local drive-backed: {other:?}",
+                path.display()
+            ),
+        },
+        other => panic!(
+            "unexpected canonical prefix for fixture {}: {other:?}",
+            path.display()
+        ),
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn test_wrapper_default_output_drive_relative_force_controls() {
+    const TEST_NAME: &str = "test_wrapper_default_output_drive_relative_force_controls";
+    if let Ok(bundle_os) = std::env::var("CHUNKER_FORCE_DRIVE_BUNDLE") {
+        let bundle = PathBuf::from(&bundle_os);
+        let sibling_dest = PathBuf::from(std::env::var_os("CHUNKER_FORCE_DRIVE_EXPECTED").unwrap());
+        let drive = std::env::var("CHUNKER_FORCE_DRIVE_LETTER")
+            .unwrap()
+            .chars()
+            .next()
+            .unwrap();
+        let dot_suffix = std::env::var("CHUNKER_FORCE_DRIVE_SUFFIX").unwrap();
+        let bundle_arg = format!("{drive}:{dot_suffix}");
+        let expected_data = read_fixture(&PathBuf::from(
+            std::env::var_os("CHUNKER_FORCE_DRIVE_SRC_FILE").unwrap(),
+        ));
+
+        std::env::set_current_dir(&bundle).expect("child set_current_dir to bundle");
+        let pre_bundle = snapshot_dir_entries(&bundle);
+
+        // 1. Omitted output with force=true replaces sibling matching canonical member name.
+        std::fs::write(
+            &sibling_dest,
+            b"stale corrupt sibling before bare drive merge",
+        )
+        .unwrap();
+        let returned = merge_bundle(Path::new(&bundle_arg), None, true, None, |_| {})
+            .unwrap_or_else(|e| {
+                panic!("forced omitted-output merge of `{bundle_arg}` must target sibling: {e}")
+            });
+        let canon_exp = std::fs::canonicalize(&sibling_dest).unwrap();
+        assert_eq!(returned.as_os_str(), canon_exp.as_os_str());
+        assert_eq!(std::fs::canonicalize(&returned).unwrap(), canon_exp);
+        assert_eq!(read_fixture(&sibling_dest), expected_data);
+        assert_eq!(snapshot_dir_entries(&bundle), pre_bundle);
+
+        // 2. Explicit drive-relative output targeting exact real member inside bundle is refused.
+        let explicit_member = format!("{drive}:part-0000.chk");
+        let err_exact = merge_bundle(
+            Path::new(&bundle_arg),
+            Some(Path::new(&explicit_member)),
+            true,
+            None,
+            |_| {},
+        )
+        .expect_err("explicit drive-relative output targeting member must be refused");
+        assert!(
+            matches!(err_exact, ChunkerError::InvalidArgument(_)),
+            "expected InvalidArgument for `{explicit_member}`, got {err_exact:?}"
+        );
+        assert_eq!(snapshot_dir_entries(&bundle), pre_bundle);
+
+        // 3. Alternate-case spelling inside a confirmed case-insensitive bundle is also refused.
+        if bundle_supports_case_insensitive_lookup(&bundle, TEST_NAME) {
+            let explicit_alt_case = format!("{drive}:PART-0000.CHK");
+            let err_alt = merge_bundle(
+                Path::new(&bundle_arg),
+                Some(Path::new(&explicit_alt_case)),
+                true,
+                None,
+                |_| {},
+            )
+            .expect_err("explicit drive-relative alternate-case member must be refused");
+            assert!(
+                matches!(err_alt, ChunkerError::InvalidArgument(_)),
+                "expected InvalidArgument for `{explicit_alt_case}`, got {err_alt:?}"
+            );
+            assert_eq!(snapshot_dir_entries(&bundle), pre_bundle);
+        }
+
+        write_stderr_marker(&format!("{TEST_NAME}: child ({bundle_arg}) completed"));
+        return;
+    }
+
+    for dot_suffix in ["", "."] {
+        let temp = common::make_temp_dir();
+        let staging = temp.path().join("src_staging");
+        let bundle_parent = temp.path().join("bundle_parent");
+        let data = common::seeded_bytes(8402, 1024 + 137);
+        let (src_file, bundle) = create_staged_bundle(
+            &staging,
+            &bundle_parent,
+            "part-0000.chk",
+            &data,
+            1024 * 1024,
+        );
+        let sibling_dest = bundle_parent.join("part-0000.chk");
+        let drive = derive_windows_drive_letter(&bundle);
+        let pre_bundle = snapshot_dir_entries(&bundle);
+
+        let exe = std::env::current_exe().unwrap();
+        let out = std::process::Command::new(exe)
+            .current_dir(&bundle)
+            .env("CHUNKER_FORCE_DRIVE_BUNDLE", &bundle)
+            .env("CHUNKER_FORCE_DRIVE_EXPECTED", &sibling_dest)
+            .env("CHUNKER_FORCE_DRIVE_LETTER", drive.to_string())
+            .env("CHUNKER_FORCE_DRIVE_SUFFIX", dot_suffix)
+            .env("CHUNKER_FORCE_DRIVE_SRC_FILE", &src_file)
+            .args(["--exact", TEST_NAME, "--nocapture"])
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            out.status.success(),
+            "{TEST_NAME} (suffix `{dot_suffix}`): child failed (status={:?}):\nstdout:\n{}\nstderr:\n{}",
+            out.status.code(),
+            String::from_utf8_lossy(&out.stdout),
+            stderr
+        );
+        assert!(stderr.contains(&format!(
+            "{TEST_NAME}: child ({drive}:{dot_suffix}) completed"
+        )));
+        assert_eq!(read_fixture(&sibling_dest), data);
+        assert_eq!(snapshot_dir_entries(&bundle), pre_bundle);
+    }
+    write_stderr_marker(&format!("{TEST_NAME}: completed"));
+}

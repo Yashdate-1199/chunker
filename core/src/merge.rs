@@ -425,6 +425,19 @@ fn classify_default_output_route(bundle: &Path) -> DefaultOutputRoute {
             use_cur_dir_fallback: true,
         };
     }
+    #[cfg(windows)]
+    {
+        let mut comps = bundle.components();
+        if matches!(
+            (comps.next(), comps.next()),
+            (Some(std::path::Component::Prefix(prefix)), None)
+                if matches!(prefix.kind(), std::path::Prefix::Disk(_))
+        ) {
+            return DefaultOutputRoute::Canonicalize {
+                use_cur_dir_fallback: false,
+            };
+        }
+    }
     match bundle.components().next_back() {
         Some(std::path::Component::CurDir | std::path::Component::ParentDir) => {
             DefaultOutputRoute::Canonicalize {
@@ -1228,20 +1241,42 @@ mod tests {
                 assert!(matches!(root_err, ChunkerError::InvalidArgument(_)));
             }
             // Drive-relative `C:` and `C:.` both parse as `[Component::Prefix(Disk('C'))]` on Windows
-            // (Rust drops trailing `.` after `Prefix` as well), so neither retains `CurDir` or classifies as `RootDir`.
-            assert_eq!(Path::new("C:.").components().count(), 1);
-            assert!(matches!(
-                Path::new("C:.").components().next_back(),
-                Some(std::path::Component::Prefix(_))
-            ));
-            assert!(matches!(
-                classify_default_output_route(Path::new("C:")),
-                DefaultOutputRoute::SafeParent
-            ));
-            assert!(matches!(
-                classify_default_output_route(Path::new("C:.")),
-                DefaultOutputRoute::SafeParent
-            ));
+            // and now route through the canonicalizer without `.` fallback (`use_cur_dir_fallback: false`).
+            for bare in ["C:", "C:.", "d:", "D:."] {
+                assert_eq!(Path::new(bare).components().count(), 1);
+                assert!(matches!(
+                    Path::new(bare).components().next_back(),
+                    Some(std::path::Component::Prefix(p))
+                        if matches!(p.kind(), std::path::Prefix::Disk(_))
+                ));
+                assert!(
+                    matches!(
+                        classify_default_output_route(Path::new(bare)),
+                        DefaultOutputRoute::Canonicalize {
+                            use_cur_dir_fallback: false
+                        }
+                    ),
+                    "expected Canonicalize {{ use_cur_dir_fallback: false }} for `{bare}`"
+                );
+            }
+
+            // Named drive-relative paths and bare verbatim disk prefix stay on SafeParent.
+            for safe in [
+                "C:bundle.chunks",
+                "C:bundle.chunks/",
+                "C:sub/bundle.chunks",
+                "C:bundle/.",
+                "C:bundle..",
+                r"\\?\C:",
+            ] {
+                assert!(
+                    matches!(
+                        classify_default_output_route(Path::new(safe)),
+                        DefaultOutputRoute::SafeParent
+                    ),
+                    "expected SafeParent for `{safe}`"
+                );
+            }
 
             let mut win_dot_calls = 0usize;
             let win_root_err = resolve_default_output_parent_with(Path::new(".."), |_| {
@@ -1258,6 +1293,19 @@ mod tests {
                     );
                 }
                 other => panic!("expected InvalidArgument, got {other:?}"),
+            }
+        }
+
+        #[cfg(not(windows))]
+        {
+            for bare in ["C:", "C:."] {
+                assert!(
+                    matches!(
+                        classify_default_output_route(Path::new(bare)),
+                        DefaultOutputRoute::SafeParent
+                    ),
+                    "non-Windows `{bare}` must remain SafeParent"
+                );
             }
         }
     }
@@ -2221,6 +2269,436 @@ mod tests {
             })
             .expect_err("ENOSYS/EIO/ENOSPC/EDQUOT must propagate");
             assert_eq!(err.raw_os_error(), Some(code));
+        }
+    }
+
+    #[cfg(windows)]
+    fn windows_fixture_drive_letter(path: &Path) -> char {
+        let canon = std::fs::canonicalize(path).expect("canonicalize Windows fixture path");
+        match canon.components().next() {
+            Some(std::path::Component::Prefix(prefix)) => match prefix.kind() {
+                std::path::Prefix::Disk(drive) | std::path::Prefix::VerbatimDisk(drive) => {
+                    drive as char
+                }
+                other => panic!("fixture {} is not drive-backed: {other:?}", path.display()),
+            },
+            other => panic!(
+                "unexpected canonical prefix for {}: {other:?}",
+                path.display()
+            ),
+        }
+    }
+
+    #[cfg(windows)]
+    fn snapshot_dir_names(dir: &Path) -> Vec<std::ffi::OsString> {
+        let mut entries: Vec<std::ffi::OsString> = std::fs::read_dir(dir)
+            .expect("read_dir for snapshot")
+            .map(|e| e.expect("dir entry").file_name())
+            .collect();
+        entries.sort();
+        entries
+    }
+
+    #[cfg(windows)]
+    fn run_self_child_in_dir(
+        cwd: &Path,
+        exact_test: &str,
+        envs: &[(&str, &std::ffi::OsStr)],
+    ) -> std::process::Output {
+        let exe = std::env::current_exe().expect("locate current test exe");
+        let mut cmd = std::process::Command::new(exe);
+        cmd.current_dir(cwd)
+            .args(["--exact", exact_test, "--nocapture"]);
+        for (k, v) in envs {
+            cmd.env(k, v);
+        }
+        cmd.output().expect("spawn child unit test process")
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn test_windows_drive_relative_canonicalizer_resolves_sibling_and_passes_raw_arg() {
+        const TEST_NAME: &str = "merge::tests::test_windows_drive_relative_canonicalizer_resolves_sibling_and_passes_raw_arg";
+        const ENV_BUNDLE: &str = "CHUNKER_A101_SIBLING_BUNDLE";
+        const ENV_SYNTH_PARENT: &str = "CHUNKER_A101_SIBLING_SYNTH_PARENT";
+        const ENV_DRIVE: &str = "CHUNKER_A101_SIBLING_DRIVE";
+        const ENV_SUFFIX: &str = "CHUNKER_A101_SIBLING_SUFFIX";
+
+        let payload = b"windows drive-relative wrapper sibling payload";
+
+        if let Some(bundle_os) = std::env::var_os(ENV_BUNDLE) {
+            let bundle = PathBuf::from(bundle_os);
+            let synth_parent = PathBuf::from(std::env::var_os(ENV_SYNTH_PARENT).unwrap());
+            let drive = std::env::var(ENV_DRIVE).unwrap();
+            let suffix = std::env::var(ENV_SUFFIX).unwrap();
+            let raw_arg = format!("{drive}:{suffix}");
+            let synth_canon_bundle = synth_parent.join("synthetic.chunks");
+            let pre_bundle = snapshot_dir_names(&bundle);
+
+            let mut calls = 0usize;
+            let mut seen_args = Vec::new();
+            let mut events = 0usize;
+            let returned = merge_bundle_with_canonicalize_for_test(
+                Path::new(&raw_arg),
+                None,
+                false,
+                None,
+                |p| {
+                    calls += 1;
+                    seen_args.push(p.as_os_str().to_os_string());
+                    Ok(synth_canon_bundle.clone())
+                },
+                |_| events += 1,
+            )
+            .unwrap_or_else(|e| panic!("merge `{raw_arg}` failed: {e}"));
+
+            let expected_dest = synth_parent.join("drive_rel_ok.bin");
+            assert_eq!(
+                calls, 1,
+                "canonicalizer must be called once for `{raw_arg}`"
+            );
+            assert_eq!(seen_args, vec![std::ffi::OsString::from(&raw_arg)]);
+            assert!(events > 0);
+            assert_eq!(returned, expected_dest);
+            assert_eq!(read_bounded(&expected_dest, 4096).unwrap(), payload);
+            assert_eq!(snapshot_dir_names(&bundle), pre_bundle);
+            return;
+        }
+
+        for suffix in ["", "."] {
+            let temp = tempfile::tempdir().unwrap();
+            let staging = temp.path().join("staging");
+            let bundle_parent = temp.path().join("bundle_parent");
+            let synth_parent = temp.path().join("synth_parent");
+            std::fs::create_dir_all(&staging).unwrap();
+            std::fs::create_dir_all(&bundle_parent).unwrap();
+            std::fs::create_dir_all(&synth_parent).unwrap();
+
+            let src_path = staging.join("drive_rel_ok.bin");
+            std::fs::write(&src_path, payload).unwrap();
+            let summary = split_file(&src_path, &bundle_parent, 1024 * 1024, None, |_| {}).unwrap();
+            let drive = windows_fixture_drive_letter(&summary.bundle_path);
+            let pre_bundle = snapshot_dir_names(&summary.bundle_path);
+
+            let out = run_self_child_in_dir(
+                &summary.bundle_path,
+                TEST_NAME,
+                &[
+                    (ENV_BUNDLE, summary.bundle_path.as_os_str()),
+                    (ENV_SYNTH_PARENT, synth_parent.as_os_str()),
+                    (ENV_DRIVE, std::ffi::OsStr::new(&drive.to_string())),
+                    (ENV_SUFFIX, std::ffi::OsStr::new(suffix)),
+                ],
+            );
+            assert!(
+                out.status.success(),
+                "child failed for suffix `{suffix}`:\nstdout:\n{}\nstderr:\n{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert_eq!(snapshot_dir_names(&summary.bundle_path), pre_bundle);
+            assert_eq!(
+                read_bounded(&synth_parent.join("drive_rel_ok.bin"), 4096).unwrap(),
+                payload
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn test_windows_drive_relative_canonicalize_io_error_propagates() {
+        const TEST_NAME: &str =
+            "merge::tests::test_windows_drive_relative_canonicalize_io_error_propagates";
+        const ENV_BUNDLE: &str = "CHUNKER_A101_IOERR_BUNDLE";
+        const ENV_DRIVE: &str = "CHUNKER_A101_IOERR_DRIVE";
+        const ENV_SUFFIX: &str = "CHUNKER_A101_IOERR_SUFFIX";
+
+        if let Some(bundle_os) = std::env::var_os(ENV_BUNDLE) {
+            let bundle = PathBuf::from(bundle_os);
+            let drive = std::env::var(ENV_DRIVE).unwrap();
+            let suffix = std::env::var(ENV_SUFFIX).unwrap();
+            let raw_arg = format!("{drive}:{suffix}");
+            let pre_bundle = snapshot_dir_names(&bundle);
+
+            let mut calls = 0usize;
+            let mut seen_args = Vec::new();
+            let mut events = 0usize;
+            let err = merge_bundle_with_canonicalize_for_test(
+                Path::new(&raw_arg),
+                None,
+                false,
+                None,
+                |p| {
+                    calls += 1;
+                    seen_args.push(p.as_os_str().to_os_string());
+                    Err(std::io::Error::new(
+                        ErrorKind::PermissionDenied,
+                        "injected drive-relative canonicalize failure",
+                    ))
+                },
+                |_| events += 1,
+            )
+            .expect_err("canonicalize I/O failure must propagate");
+
+            assert_eq!(
+                calls, 1,
+                "canonicalizer must be called once for `{raw_arg}`"
+            );
+            assert_eq!(seen_args, vec![std::ffi::OsString::from(&raw_arg)]);
+            assert_eq!(events, 0);
+            match err {
+                ChunkerError::Io(ref io_err) => {
+                    assert_eq!(io_err.kind(), ErrorKind::PermissionDenied);
+                    assert_eq!(
+                        io_err.to_string(),
+                        "injected drive-relative canonicalize failure"
+                    );
+                    assert_eq!(
+                        err.to_string(),
+                        "I/O error: injected drive-relative canonicalize failure"
+                    );
+                }
+                other => panic!("expected ChunkerError::Io, got {other:?}"),
+            }
+            assert_eq!(snapshot_dir_names(&bundle), pre_bundle);
+            return;
+        }
+
+        for suffix in ["", "."] {
+            let temp = tempfile::tempdir().unwrap();
+            let staging = temp.path().join("staging");
+            let bundle_parent = temp.path().join("bundle_parent");
+            std::fs::create_dir_all(&staging).unwrap();
+            std::fs::create_dir_all(&bundle_parent).unwrap();
+
+            let src_path = staging.join("drive_rel_err.bin");
+            std::fs::write(&src_path, b"drive relative io error payload").unwrap();
+            let summary = split_file(&src_path, &bundle_parent, 1024 * 1024, None, |_| {}).unwrap();
+            let drive = windows_fixture_drive_letter(&summary.bundle_path);
+
+            let out = run_self_child_in_dir(
+                &summary.bundle_path,
+                TEST_NAME,
+                &[
+                    (ENV_BUNDLE, summary.bundle_path.as_os_str()),
+                    (ENV_DRIVE, std::ffi::OsStr::new(&drive.to_string())),
+                    (ENV_SUFFIX, std::ffi::OsStr::new(suffix)),
+                ],
+            );
+            assert!(
+                out.status.success(),
+                "child failed for suffix `{suffix}`:\nstdout:\n{}\nstderr:\n{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn test_windows_drive_relative_invalid_manifest_precedes_canonicalize() {
+        const TEST_NAME: &str =
+            "merge::tests::test_windows_drive_relative_invalid_manifest_precedes_canonicalize";
+        const ENV_BUNDLE: &str = "CHUNKER_A101_BADMANIFEST_BUNDLE";
+        const ENV_DRIVE: &str = "CHUNKER_A101_BADMANIFEST_DRIVE";
+        const ENV_SUFFIX: &str = "CHUNKER_A101_BADMANIFEST_SUFFIX";
+
+        if let Some(bundle_os) = std::env::var_os(ENV_BUNDLE) {
+            let bundle = PathBuf::from(bundle_os);
+            let drive = std::env::var(ENV_DRIVE).unwrap();
+            let suffix = std::env::var(ENV_SUFFIX).unwrap();
+            let raw_arg = format!("{drive}:{suffix}");
+            let pre_bundle = snapshot_dir_names(&bundle);
+
+            let mut calls = 0usize;
+            let mut events = 0usize;
+            let err = merge_bundle_with_canonicalize_for_test(
+                Path::new(&raw_arg),
+                None,
+                false,
+                None,
+                |_| {
+                    calls += 1;
+                    Err(std::io::Error::new(
+                        ErrorKind::PermissionDenied,
+                        "canonicalize must not run on invalid manifest",
+                    ))
+                },
+                |_| events += 1,
+            )
+            .expect_err("invalid manifest must fail before canonicalize");
+
+            assert_eq!(calls, 0);
+            assert_eq!(events, 0);
+            match err {
+                ChunkerError::InvalidManifest(ref msg) => {
+                    assert_eq!(msg, "Unsupported version or hash algorithm");
+                }
+                other => panic!("expected InvalidManifest, got {other:?}"),
+            }
+            assert_eq!(snapshot_dir_names(&bundle), pre_bundle);
+            return;
+        }
+
+        for suffix in ["", "."] {
+            let temp = tempfile::tempdir().unwrap();
+            let bundle = temp.path().join("bad_manifest.chunks");
+            std::fs::create_dir_all(&bundle).unwrap();
+            let bad_manifest = Manifest {
+                version: 99,
+                hash_algorithm: "blake3".to_string(),
+                original_file: OriginalFileInfo {
+                    name: "orig.bin".to_string(),
+                    size_bytes: 0,
+                    blake3: blake3::hash(b"").to_hex().to_string(),
+                },
+                chunk_size_bytes: 1024 * 1024,
+                total_chunks: 0,
+                chunks: Vec::new(),
+            };
+            std::fs::write(
+                bundle.join("manifest.json"),
+                serde_json::to_string_pretty(&bad_manifest).unwrap(),
+            )
+            .unwrap();
+
+            let drive = windows_fixture_drive_letter(&bundle);
+            let out = run_self_child_in_dir(
+                &bundle,
+                TEST_NAME,
+                &[
+                    (ENV_BUNDLE, bundle.as_os_str()),
+                    (ENV_DRIVE, std::ffi::OsStr::new(&drive.to_string())),
+                    (ENV_SUFFIX, std::ffi::OsStr::new(suffix)),
+                ],
+            );
+            assert!(
+                out.status.success(),
+                "child failed for suffix `{suffix}`:\nstdout:\n{}\nstderr:\n{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn test_windows_drive_relative_resolved_root_refusal_and_explicit_output_bypass() {
+        const TEST_NAME: &str = "merge::tests::test_windows_drive_relative_resolved_root_refusal_and_explicit_output_bypass";
+        const ENV_BUNDLE: &str = "CHUNKER_A101_ROOT_BUNDLE";
+        const ENV_OUT_DIR: &str = "CHUNKER_A101_ROOT_OUT_DIR";
+        const ENV_DRIVE: &str = "CHUNKER_A101_ROOT_DRIVE";
+        const ENV_SUFFIX: &str = "CHUNKER_A101_ROOT_SUFFIX";
+
+        let payload = b"drive-relative root refusal and explicit output bypass payload";
+
+        if let Some(bundle_os) = std::env::var_os(ENV_BUNDLE) {
+            let bundle = PathBuf::from(bundle_os);
+            let out_dir = PathBuf::from(std::env::var_os(ENV_OUT_DIR).unwrap());
+            let drive = std::env::var(ENV_DRIVE).unwrap();
+            let suffix = std::env::var(ENV_SUFFIX).unwrap();
+            let raw_arg = format!("{drive}:{suffix}");
+            let synthetic_root = PathBuf::from(format!(r"\\?\{drive}:\"));
+            let pre_bundle = snapshot_dir_names(&bundle);
+            let pre_out_dir = snapshot_dir_names(&out_dir);
+
+            // 1. Omitted output with root-returning canonicalizer refuses with original spelling.
+            let mut root_calls = 0usize;
+            let mut seen_args = Vec::new();
+            let mut root_events = 0usize;
+            let root_err = merge_bundle_with_canonicalize_for_test(
+                Path::new(&raw_arg),
+                None,
+                false,
+                None,
+                |p| {
+                    root_calls += 1;
+                    seen_args.push(p.as_os_str().to_os_string());
+                    Ok(synthetic_root.clone())
+                },
+                |_| root_events += 1,
+            )
+            .expect_err("resolved root without parent must fail");
+
+            assert_eq!(
+                root_calls, 1,
+                "canonicalizer must be called once for `{raw_arg}`"
+            );
+            assert_eq!(seen_args, vec![std::ffi::OsString::from(&raw_arg)]);
+            assert_eq!(root_events, 0);
+            let expected_inner = format!(
+                "Cannot determine default output directory beside root bundle path: {raw_arg}. Specify --output."
+            );
+            let expected_outer = format!("Invalid argument: {expected_inner}");
+            match root_err {
+                ChunkerError::InvalidArgument(ref msg) => {
+                    assert_eq!(msg, &expected_inner);
+                    assert_eq!(root_err.to_string(), expected_outer);
+                }
+                other => panic!("expected InvalidArgument, got {other:?}"),
+            }
+            assert_eq!(snapshot_dir_names(&bundle), pre_bundle);
+            assert_eq!(snapshot_dir_names(&out_dir), pre_out_dir);
+
+            // 2. Explicit output bypasses the root-returning canonicalizer completely.
+            let explicit_dest = out_dir.join("explicit_restored.bin");
+            let mut bypass_calls = 0usize;
+            let merged = merge_bundle_with_canonicalize_for_test(
+                Path::new(&raw_arg),
+                Some(&explicit_dest),
+                false,
+                None,
+                |_| {
+                    bypass_calls += 1;
+                    Ok(synthetic_root.clone())
+                },
+                |_| {},
+            )
+            .expect("explicit output must bypass omitted-output canonicalizer");
+
+            assert_eq!(bypass_calls, 0);
+            assert_eq!(merged, explicit_dest);
+            assert_eq!(read_bounded(&explicit_dest, 4096).unwrap(), payload);
+            assert_eq!(snapshot_dir_names(&bundle), pre_bundle);
+            return;
+        }
+
+        for suffix in ["", "."] {
+            let temp = tempfile::tempdir().unwrap();
+            let staging = temp.path().join("staging");
+            let bundle_parent = temp.path().join("bundle_parent");
+            let out_dir = temp.path().join("explicit_out");
+            std::fs::create_dir_all(&staging).unwrap();
+            std::fs::create_dir_all(&bundle_parent).unwrap();
+            std::fs::create_dir_all(&out_dir).unwrap();
+
+            let src_path = staging.join("root_bypass.bin");
+            std::fs::write(&src_path, payload).unwrap();
+            let summary = split_file(&src_path, &bundle_parent, 1024 * 1024, None, |_| {}).unwrap();
+            let drive = windows_fixture_drive_letter(&summary.bundle_path);
+            let pre_bundle = snapshot_dir_names(&summary.bundle_path);
+
+            let out = run_self_child_in_dir(
+                &summary.bundle_path,
+                TEST_NAME,
+                &[
+                    (ENV_BUNDLE, summary.bundle_path.as_os_str()),
+                    (ENV_OUT_DIR, out_dir.as_os_str()),
+                    (ENV_DRIVE, std::ffi::OsStr::new(&drive.to_string())),
+                    (ENV_SUFFIX, std::ffi::OsStr::new(suffix)),
+                ],
+            );
+            assert!(
+                out.status.success(),
+                "child failed for suffix `{suffix}`:\nstdout:\n{}\nstderr:\n{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert_eq!(snapshot_dir_names(&summary.bundle_path), pre_bundle);
+            assert_eq!(
+                read_bounded(&out_dir.join("explicit_restored.bin"), 4096).unwrap(),
+                payload
+            );
         }
     }
 }
