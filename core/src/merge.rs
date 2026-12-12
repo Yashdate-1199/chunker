@@ -317,6 +317,12 @@ fn ensure_not_bundle_member(
     manifest: &Manifest,
     destination: &Path,
 ) -> Result<(), ChunkerError> {
+    let bundle = if bundle.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        bundle
+    };
+
     #[cfg(windows)]
     {
         ensure_not_bundle_member_with_lookup(
