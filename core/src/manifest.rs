@@ -444,6 +444,28 @@ pub(crate) fn save_manifest_atomic_with_limit(
     manifest: &Manifest,
     limit: u64,
 ) -> Result<PathBuf, ChunkerError> {
+    let (tmp_path, mut guard) = prepare_manifest_with_limit(bundle_dir, manifest, limit)?;
+    let manifest_path = bundle_dir.join("manifest.json");
+    std::fs::rename(tmp_path, &manifest_path)?;
+    guard.disarm();
+    Ok(manifest_path)
+}
+
+/// Return a closed, synced manifest whose caller owns publication or cleanup.
+pub(crate) fn prepare_manifest_with_limit(
+    bundle_dir: &Path,
+    manifest: &Manifest,
+    limit: u64,
+) -> Result<(PathBuf, TmpFileGuard), ChunkerError> {
+    prepare_manifest_with_sync(bundle_dir, manifest, limit, std::fs::File::sync_all)
+}
+
+pub(crate) fn prepare_manifest_with_sync(
+    bundle_dir: &Path,
+    manifest: &Manifest,
+    limit: u64,
+    sync: impl FnOnce(&std::fs::File) -> std::io::Result<()>,
+) -> Result<(PathBuf, TmpFileGuard), ChunkerError> {
     validate_manifest(manifest)?;
 
     let manifest_path = bundle_dir.join("manifest.json");
@@ -477,14 +499,11 @@ pub(crate) fn save_manifest_atomic_with_limit(
         let mut writer = std::io::BufWriter::new(file);
         write_manifest_pretty_with_limit(&mut writer, manifest, limit)?;
         let file = writer.into_inner().map_err(|e| e.into_error())?;
-        file.sync_all()?;
+        sync(&file)?;
         drop(file);
     }
 
-    std::fs::rename(&tmp_path, &manifest_path)?;
-    guard.disarm();
-
-    Ok(manifest_path)
+    Ok((tmp_path, guard))
 }
 
 #[cfg(test)]
@@ -846,6 +865,37 @@ mod tests {
             other => panic!("expected InvalidManifest, got {other:?}"),
         }
         assert!(spy_over.buf.len() < exact_len);
+    }
+
+    #[test]
+    fn manifest_serialization_and_flush_errors_propagate() {
+        struct FailingWriter(bool);
+        impl Write for FailingWriter {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                if self.0 {
+                    Err(std::io::Error::other("serialize"))
+                } else {
+                    Ok(buf.len())
+                }
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Err(std::io::Error::other("flush"))
+            }
+        }
+        let manifest = build_sample_manifest("file", 8, 4);
+        for (write, message) in [(true, "serialize"), (false, "flush")] {
+            let err = write_manifest_pretty_with_limit(
+                FailingWriter(write),
+                &manifest,
+                MAX_MANIFEST_BYTES,
+            )
+            .unwrap_err();
+            assert!(
+                matches!(&err,ChunkerError::Io(e) if e.kind()==std::io::ErrorKind::Other),
+                "{err:?}"
+            );
+            assert_eq!(err.to_string(), format!("I/O error: {message}"));
+        }
     }
 
     #[test]

@@ -1,15 +1,20 @@
-use std::fs::{File, Metadata};
-use std::io::{Read, Seek, Write};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{self, File, Metadata};
+use std::io::{self, ErrorKind, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 use crate::error::ChunkerError;
-use crate::fs_utils::{check_free_space, clean_orphan_chunks, clean_stale_tmp_files};
+use crate::fs_utils::{
+    check_free_space, clean_orphan_chunks_with_entries_unstable,
+    clean_stale_tmp_files_with_entries_unstable, parse_canonical_chunk_index,
+};
 use crate::guard::TmpFileGuard;
 use crate::manifest::{
     ChunkInfo, MAX_MANIFEST_BYTES, Manifest, OriginalFileInfo, canonical_chunk_filename,
-    predict_manifest_json_size_with_limit, save_manifest_atomic_with_limit,
+    predict_manifest_json_size_with_limit, prepare_manifest_with_limit,
+    save_manifest_atomic_with_limit,
 };
 use crate::progress::{OperationKind, ProgressEvent};
 use crate::security::{extract_filename, make_tmp_path, validate_plain_filename};
@@ -140,8 +145,283 @@ where
         cancel_token,
         on_progress,
         MAX_MANIFEST_BYTES,
-        clean_orphan_chunks,
+        clean_fresh_orphans,
+        &mut Disk,
     )
+}
+
+// Keep the filesystem operations that need deterministic failure tests private.
+trait SplitIo {
+    fn create_stage(&mut self, path: &Path) -> io::Result<()> {
+        fs::create_dir(path)
+    }
+
+    fn inspect(&mut self, file: &File) -> io::Result<Metadata> {
+        file.metadata()
+    }
+
+    fn open(&mut self, path: &Path) -> io::Result<File> {
+        File::open(path)
+    }
+
+    fn candidate(&mut self, file: File) -> impl Read {
+        file
+    }
+
+    fn space(
+        &mut self,
+        dir: &Path,
+        total: u64,
+        reused: u64,
+        overhead: u64,
+    ) -> Result<(), ChunkerError> {
+        check_free_space(dir, total, reused, overhead)
+    }
+
+    fn writer<'a>(&mut self, file: &'a mut File) -> impl Write + 'a {
+        file
+    }
+
+    fn sync(&mut self, file: &File) -> io::Result<()> {
+        file.sync_all()
+    }
+
+    fn prepare(
+        &mut self,
+        dir: &Path,
+        manifest: &Manifest,
+        limit: u64,
+    ) -> Result<(PathBuf, TmpFileGuard), ChunkerError> {
+        prepare_manifest_with_limit(dir, manifest, limit)
+    }
+
+    fn remove(&mut self, path: &Path) -> io::Result<()> {
+        fs::remove_file(path)
+    }
+
+    fn rename(&mut self, from: &Path, to: &Path) -> io::Result<()> {
+        fs::rename(from, to)
+    }
+}
+
+struct Disk;
+impl SplitIo for Disk {}
+
+fn lookup(path: &Path) -> io::Result<Option<Metadata>> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => Ok(Some(meta)),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+fn linked(meta: &Metadata) -> bool {
+    // A Windows junction is a reparse point but need not be a symbolic link.
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+    }
+    #[cfg(not(windows))]
+    meta.is_symlink()
+}
+
+fn require_member(path: &Path, meta: &Metadata) -> io::Result<()> {
+    if !meta.is_file() || linked(meta) {
+        return Err(io::Error::new(
+            ErrorKind::InvalidData,
+            format!(
+                "Split bundle member must be a regular file: {}",
+                path.display()
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn ensure_bundle(dir: &Path) -> io::Result<()> {
+    let refuse = || {
+        io::Error::new(
+            ErrorKind::InvalidData,
+            format!(
+                "Split bundle directory must not be a link: {}",
+                dir.display()
+            ),
+        )
+    };
+    if lookup(dir)?.as_ref().is_some_and(linked) {
+        return Err(refuse());
+    }
+    fs::create_dir_all(dir)?;
+    let meta = fs::symlink_metadata(dir)?;
+    if linked(&meta) {
+        return Err(refuse());
+    }
+    if !meta.is_dir() {
+        return Err(ErrorKind::NotADirectory.into());
+    }
+    Ok(())
+}
+
+struct Members {
+    manifest: bool,
+    chunks: BTreeMap<usize, u64>,
+}
+
+// Listing supplies exact spellings; lookup supplies the directory's own alias
+// rules. Two separately listed spellings are distinct even for hard links.
+fn inspect_bundle(dir: &Path, total: usize) -> Result<Members, ChunkerError> {
+    ensure_bundle(dir)?;
+    let mut exact = BTreeSet::new();
+    let mut indices = BTreeSet::new();
+    let mut temps = Vec::new();
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        if name.ends_with(".tmp") {
+            temps.push(Ok(entry.path()));
+        } else if name.eq_ignore_ascii_case("manifest.json") {
+            exact.insert(name);
+        } else if let Some(index) = parse_canonical_chunk_index(&name.to_ascii_lowercase()) {
+            indices.insert(index);
+            exact.insert(name);
+        }
+    }
+    let inspect = |name: &str| -> io::Result<Option<u64>> {
+        let path = dir.join(name);
+        if exact.contains(name) {
+            let meta = fs::symlink_metadata(&path)?;
+            require_member(&path, &meta)?;
+            return Ok(Some(meta.len()));
+        }
+        if let Some(meta) = lookup(&path)? {
+            require_member(&path, &meta)?;
+            return Err(io::Error::new(
+                ErrorKind::AlreadyExists,
+                format!(
+                    "Split bundle filename conflicts with an existing entry: {}",
+                    path.display()
+                ),
+            ));
+        }
+        Ok(None)
+    };
+    let manifest = inspect("manifest.json")?.is_some();
+    let mut chunks = BTreeMap::new();
+    for index in (0..total).chain(indices.range(total..).copied()) {
+        if let Some(len) = inspect(&canonical_chunk_filename(index))? {
+            chunks.insert(index, len);
+        }
+    }
+    let members = Members { manifest, chunks };
+    clean_stale_tmp_files_with_entries_unstable(temps, |path| {
+        let meta = fs::symlink_metadata(path)?;
+        Ok(meta.is_file() && !linked(&meta))
+    })?;
+    Ok(members)
+}
+
+fn clean_fresh_orphans(dir: &Path, start: usize) -> Result<(), ChunkerError> {
+    let entries = fs::read_dir(dir)?.map(|e| e.map(|entry| entry.path()));
+    clean_orphan_chunks_with_entries_unstable(entries, start, |path| {
+        require_member(path, &fs::symlink_metadata(path)?)?;
+        Ok(true)
+    })
+}
+
+fn short_source(read: u64, expected: u64) -> ChunkerError {
+    io::Error::new(
+        ErrorKind::UnexpectedEof,
+        format!("File ended prematurely: read {read} bytes, expected {expected}"),
+    )
+    .into()
+}
+
+fn occupied_temp(path: &Path) -> io::Error {
+    io::Error::new(
+        ErrorKind::AlreadyExists,
+        format!(
+            "Temporary file already exists: {}. If it is a leftover from an earlier run, remove it and retry.",
+            path.display()
+        ),
+    )
+}
+
+#[derive(Default)]
+struct Stage(Option<PathBuf>);
+
+impl Stage {
+    fn for_write(&mut self, root: &Path, name: &str, ops: &mut impl SplitIo) -> io::Result<&Path> {
+        let temp = make_tmp_path(&root.join(name));
+        if let Some(meta) = lookup(&temp)? {
+            if !meta.is_file() || linked(&meta) {
+                return Err(io::Error::new(
+                    ErrorKind::InvalidData,
+                    format!(
+                        "Split temporary path is not a regular file: {}",
+                        temp.display()
+                    ),
+                ));
+            }
+            return Err(occupied_temp(&temp));
+        }
+        if self.0.is_none() {
+            for attempt in 0..64 {
+                let path = root.join(format!(".chunker-stage-{}-{attempt}", std::process::id()));
+                match ops.create_stage(&path) {
+                    Ok(()) => {
+                        self.0 = Some(path);
+                        break;
+                    }
+                    Err(e) if e.kind() == ErrorKind::AlreadyExists && attempt < 63 => continue,
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+        Ok(self.0.as_deref().expect("stage created or error returned"))
+    }
+}
+
+impl Drop for Stage {
+    fn drop(&mut self) {
+        if let Some(path) = &self.0 {
+            // A foreign child must survive, even after successful publication.
+            let _ = fs::remove_dir(path);
+        }
+    }
+}
+
+// No cancellation or rollback beyond this boundary. A failed installation
+// must not advertise a mixture of chunks under either manifest.
+fn install(
+    dir: &Path,
+    members: &Members,
+    reused: usize,
+    prepared: &mut [TmpFileGuard],
+    (temp, mut manifest_guard): (PathBuf, TmpFileGuard),
+    ops: &mut impl SplitIo,
+) -> io::Result<()> {
+    let manifest_path = dir.join("manifest.json");
+    if members.manifest {
+        ops.remove(&manifest_path)?;
+    }
+    for (offset, guard) in prepared.iter_mut().enumerate() {
+        let dest = dir.join(canonical_chunk_filename(reused + offset));
+        ops.rename(guard.path().expect("prepared chunk is armed"), &dest)?;
+        guard.disarm();
+    }
+    let total = reused + prepared.len();
+    for (&index, _) in members.chunks.range(total..) {
+        let path = dir.join(canonical_chunk_filename(index));
+        require_member(&path, &fs::symlink_metadata(&path)?)?;
+        ops.remove(&path)?;
+    }
+    ops.rename(&temp, &manifest_path)?;
+    manifest_guard.disarm();
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -156,6 +436,7 @@ fn split_with_reader_and_limit<R: Read + Seek, F>(
     mut on_progress: F,
     manifest_limit: u64,
     clean_empty_orphans: impl FnOnce(&Path, usize) -> Result<(), ChunkerError>,
+    ops: &mut impl SplitIo,
 ) -> Result<SplitSummary, ChunkerError>
 where
     F: FnMut(ProgressEvent),
@@ -177,7 +458,7 @@ where
         return Err(ChunkerError::Cancelled);
     }
 
-    predict_manifest_json_size_with_limit(
+    let predicted = predict_manifest_json_size_with_limit(
         original_filename,
         expected_size,
         chunk_size,
@@ -185,18 +466,13 @@ where
     )?;
 
     let bundle_dir = output_dir.join(format!("{}.chunks", original_filename));
-    std::fs::create_dir_all(&bundle_dir)?;
+    let total_chunks = usize::try_from(expected_size.div_ceil(chunk_size))
+        .map_err(|_| ChunkerError::InvalidArgument("Total chunks exceeds usize capacity".into()))?;
+    let members = inspect_bundle(&bundle_dir, total_chunks)?;
+    let replacing = members.manifest || !members.chunks.is_empty();
 
-    let old_manifest = bundle_dir.join("manifest.json");
-    match std::fs::remove_file(&old_manifest) {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(ChunkerError::Io(e)),
-    }
-    clean_stale_tmp_files(&bundle_dir)?;
-
-    if expected_size == 0 {
-        check_free_space(&bundle_dir, 0, 0, 1024 * 1024)?;
+    if expected_size == 0 && !replacing {
+        ops.space(&bundle_dir, 0, 0, 1024 * 1024)?;
 
         // Probe for growth: a zero-expected source must have no bytes.
         let mut probe = [0u8; 1];
@@ -244,20 +520,20 @@ where
         });
     }
 
-    let total_chunks_u64 = expected_size.div_ceil(chunk_size);
-    let total_chunks = usize::try_from(total_chunks_u64)
-        .map_err(|_| ChunkerError::InvalidArgument("Total chunks exceeds usize capacity".into()))?;
-
     // ── Resume phase: verify candidate chunks against source bytes ───────────
     let mut resume_chunk_index = 0usize;
     let mut recorded_chunks: Vec<ChunkInfo> = Vec::with_capacity(total_chunks);
     let mut master_hasher = blake3::Hasher::new();
     let mut total_bytes_read = 0u64;
 
-    let mut candidate_buffer_source = vec![0u8; buffer_size];
-    let mut candidate_buffer_chunk = vec![0u8; buffer_size];
+    let mut buffer = vec![0u8; buffer_size];
+    let mut candidate_buffer_chunk = if replacing {
+        vec![0u8; buffer_size]
+    } else {
+        Vec::new()
+    };
 
-    while resume_chunk_index < total_chunks {
+    while replacing && resume_chunk_index < total_chunks {
         if is_cancelled(cancel_token) {
             return Err(ChunkerError::Cancelled);
         }
@@ -265,19 +541,8 @@ where
         let chunk_filename = canonical_chunk_filename(resume_chunk_index);
         let chunk_path = bundle_dir.join(&chunk_filename);
 
-        if !chunk_path.is_file() {
-            break;
-        }
-
-        let expected_this_chunk = if resume_chunk_index == total_chunks - 1 {
-            let rem = expected_size % chunk_size;
-            if rem == 0 { chunk_size } else { rem }
-        } else {
-            chunk_size
-        };
-
-        let meta = chunk_path.metadata()?;
-        if meta.len() != expected_this_chunk {
+        let expected_this_chunk = chunk_size.min(expected_size - total_bytes_read);
+        if members.chunks.get(&resume_chunk_index) != Some(&expected_this_chunk) {
             break;
         }
 
@@ -285,7 +550,20 @@ where
         let checkpoint_hasher = master_hasher.clone();
         let checkpoint_pos = reader.stream_position()?;
 
-        let mut chunk_file = File::open(&chunk_path)?;
+        let file = ops.open(&chunk_path)?;
+        let opened = ops.inspect(&file)?;
+        require_member(&chunk_path, &opened)?;
+        if opened.len() != expected_this_chunk {
+            return Err(io::Error::new(
+                ErrorKind::InvalidData,
+                format!(
+                    "Chunk size changed before comparison: {}",
+                    chunk_path.display()
+                ),
+            )
+            .into());
+        }
+        let mut chunk_file = ops.candidate(file);
         let mut chunk_hasher = blake3::Hasher::new();
         let mut chunk_bytes_verified = 0u64;
         let mut mismatch = false;
@@ -294,44 +572,38 @@ where
             let to_read =
                 (expected_this_chunk - chunk_bytes_verified).min(buffer_size as u64) as usize;
 
-            let source_n = match read_full(reader, &mut candidate_buffer_source[..to_read]) {
-                Ok(n) => n,
-                Err(e) => {
-                    drop(chunk_file);
-                    return Err(ChunkerError::Io(e));
-                }
-            };
-
-            let chunk_n = match read_full(&mut chunk_file, &mut candidate_buffer_chunk[..to_read]) {
-                Ok(n) => n,
-                Err(e) => {
-                    drop(chunk_file);
-                    return Err(ChunkerError::Io(e));
-                }
-            };
-
+            let source_n = read_full(reader, &mut buffer[..to_read])?;
+            if source_n != to_read {
+                return Err(short_source(
+                    total_bytes_read + chunk_bytes_verified + source_n as u64,
+                    expected_size,
+                ));
+            }
+            let chunk_n = read_full(&mut chunk_file, &mut candidate_buffer_chunk[..to_read])?;
+            if chunk_n != to_read {
+                return Err(io::Error::new(
+                    ErrorKind::UnexpectedEof,
+                    format!("Chunk ended prematurely: {}", chunk_path.display()),
+                )
+                .into());
+            }
             if is_cancelled(cancel_token) {
-                drop(chunk_file);
                 return Err(ChunkerError::Cancelled);
             }
 
-            if source_n == 0
-                || source_n != chunk_n
-                || candidate_buffer_source[..source_n] != candidate_buffer_chunk[..chunk_n]
-            {
+            if buffer[..to_read] != candidate_buffer_chunk[..to_read] {
                 mismatch = true;
                 break;
             }
 
-            master_hasher.update(&candidate_buffer_source[..source_n]);
+            master_hasher.update(&buffer[..source_n]);
             chunk_hasher.update(&candidate_buffer_chunk[..chunk_n]);
             chunk_bytes_verified += source_n as u64;
         }
 
-        // Drop chunk_file handle before early cleanup or writing (Windows file locking)
         drop(chunk_file);
 
-        if mismatch || chunk_bytes_verified != expected_this_chunk {
+        if mismatch {
             // Rollback master hasher and reader position
             master_hasher = checkpoint_hasher;
             reader.seek(std::io::SeekFrom::Start(checkpoint_pos))?;
@@ -359,24 +631,27 @@ where
         resume_chunk_index += 1;
     }
 
-    // Check cancellation immediately before early cleanup
+    drop(candidate_buffer_chunk);
+    // The last reuse callback can cancel even when there is nothing to write.
     if is_cancelled(cancel_token) {
         return Err(ChunkerError::Cancelled);
     }
 
-    // Clean from first invalid index onward before writing
-    clean_orphan_chunks(&bundle_dir, resume_chunk_index)?;
-
-    // Single post-resume space check with verified bytes subtracted and 1 MiB overhead
-    check_free_space(&bundle_dir, expected_size, total_bytes_read, 1024 * 1024)?;
+    let overhead = if replacing {
+        predicted.saturating_add(1_048_576)
+    } else {
+        1_048_576
+    };
+    ops.space(&bundle_dir, expected_size, total_bytes_read, overhead)?;
 
     // ── Write phase: write remaining chunks ──────────────────────────────────
-    let mut buffer = vec![0u8; buffer_size];
     let mut current_chunk_index = resume_chunk_index;
     let mut current_chunk_written = 0u64;
     let mut chunk_hasher = blake3::Hasher::new();
 
-    // Guard declared FIRST, writer declared SECOND for correct LIFO drop order on Windows.
+    // Reverse drop order: close the writer, remove owned files, then the empty stage.
+    let mut stage = Stage::default();
+    let mut prepared = Vec::new();
     let mut chunk_guard = TmpFileGuard::empty();
     let mut chunk_writer: Option<File> = None;
 
@@ -415,8 +690,12 @@ where
         while buffer_offset < bytes_read {
             if chunk_writer.is_none() {
                 let chunk_filename = canonical_chunk_filename(current_chunk_index);
-                let final_chunk_path = bundle_dir.join(&chunk_filename);
-                let tmp_chunk_path = make_tmp_path(&final_chunk_path);
+                let dir = if replacing {
+                    stage.for_write(&bundle_dir, &chunk_filename, ops)?
+                } else {
+                    &bundle_dir
+                };
+                let tmp_chunk_path = make_tmp_path(&dir.join(&chunk_filename));
 
                 let file = match std::fs::OpenOptions::new()
                     .write(true)
@@ -424,17 +703,11 @@ where
                     .open(&tmp_chunk_path)
                 {
                     Ok(file) => {
-                        chunk_guard.reset(tmp_chunk_path.clone());
+                        chunk_guard.reset(tmp_chunk_path);
                         file
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                        return Err(ChunkerError::Io(std::io::Error::new(
-                            std::io::ErrorKind::AlreadyExists,
-                            format!(
-                                "Temporary file already exists: {}. If it is a leftover from an earlier run, remove it and retry.",
-                                tmp_chunk_path.display()
-                            ),
-                        )));
+                        return Err(occupied_temp(&tmp_chunk_path).into());
                     }
                     Err(e) => return Err(ChunkerError::Io(e)),
                 };
@@ -457,7 +730,8 @@ where
 
             last_chunk_index = current_chunk_index;
             master_hasher.update(slice);
-            chunk_writer.as_mut().unwrap().write_all(slice)?;
+            ops.writer(chunk_writer.as_mut().unwrap())
+                .write_all(slice)?;
             chunk_hasher.update(slice);
 
             current_chunk_written += slice_len as u64;
@@ -465,16 +739,20 @@ where
 
             if current_chunk_written == expected_this_chunk {
                 let file = chunk_writer.take().unwrap();
-                file.sync_all()?;
+                ops.sync(&file)?;
                 drop(file);
 
                 let chunk_hash = chunk_hasher.finalize().to_hex().to_string();
                 let chunk_filename = canonical_chunk_filename(current_chunk_index);
-                let final_chunk_path = bundle_dir.join(&chunk_filename);
-                let tmp_chunk_path = make_tmp_path(&final_chunk_path);
-
-                std::fs::rename(&tmp_chunk_path, &final_chunk_path)?;
-                chunk_guard.disarm();
+                if replacing {
+                    prepared.push(std::mem::replace(&mut chunk_guard, TmpFileGuard::empty()));
+                } else {
+                    fs::rename(
+                        chunk_guard.path().expect("active chunk is armed"),
+                        bundle_dir.join(&chunk_filename),
+                    )?;
+                    chunk_guard.disarm();
+                }
 
                 recorded_chunks.push(ChunkInfo {
                     index: current_chunk_index,
@@ -498,12 +776,7 @@ where
     }
 
     if total_bytes_read < expected_size {
-        return Err(ChunkerError::Io(std::io::Error::new(
-            std::io::ErrorKind::UnexpectedEof,
-            format!(
-                "File ended prematurely: read {total_bytes_read} bytes, expected {expected_size}"
-            ),
-        )));
+        return Err(short_source(total_bytes_read, expected_size));
     }
 
     // Probe for buffer-aligned growth: when the read loop exits because
@@ -537,7 +810,9 @@ where
         return Err(ChunkerError::Cancelled);
     }
 
-    clean_orphan_chunks(&bundle_dir, total_chunks)?;
+    if !replacing {
+        clean_fresh_orphans(&bundle_dir, total_chunks)?;
+    }
 
     let master_hash = master_hasher.finalize().to_hex().to_string();
     let manifest = Manifest {
@@ -553,11 +828,26 @@ where
         chunks: recorded_chunks,
     };
 
-    if is_cancelled(cancel_token) {
-        return Err(ChunkerError::Cancelled);
+    if replacing {
+        let dir = stage.for_write(&bundle_dir, "manifest.json", ops)?;
+        let staged_manifest = ops.prepare(dir, &manifest, manifest_limit)?;
+        if is_cancelled(cancel_token) {
+            return Err(ChunkerError::Cancelled);
+        }
+        install(
+            &bundle_dir,
+            &members,
+            resume_chunk_index,
+            &mut prepared,
+            staged_manifest,
+            ops,
+        )?;
+    } else {
+        if is_cancelled(cancel_token) {
+            return Err(ChunkerError::Cancelled);
+        }
+        save_manifest_atomic_with_limit(&bundle_dir, &manifest, manifest_limit)?;
     }
-
-    save_manifest_atomic_with_limit(&bundle_dir, &manifest, manifest_limit)?;
 
     Ok(SplitSummary {
         bundle_path: bundle_dir,
@@ -568,10 +858,1080 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fs_utils::clean_orphan_chunks;
     use crate::manifest::parse_manifest_with_limit;
     use crate::merge::merge_bundle;
     use crate::verify::verify_bundle;
+    use std::cell::Cell;
+    use std::collections::BTreeMap;
     use std::io::Cursor;
+    use std::io::{ErrorKind, SeekFrom};
+    use std::rc::Rc;
+    use std::sync::atomic::Ordering;
+
+    fn bytes(path: &Path) -> Vec<u8> {
+        let mut data = Vec::new();
+        File::open(path).unwrap().read_to_end(&mut data).unwrap();
+        data
+    }
+
+    type Files = BTreeMap<String, Vec<u8>>;
+    fn files(dir: &Path) -> Files {
+        fs::read_dir(dir)
+            .unwrap()
+            .map(|item| {
+                let entry = item.unwrap();
+                assert!(
+                    entry.file_type().unwrap().is_file(),
+                    "unexpected entry {:?}",
+                    entry.path()
+                );
+                (
+                    entry.file_name().into_string().unwrap(),
+                    bytes(&entry.path()),
+                )
+            })
+            .collect()
+    }
+
+    fn assert_io(err: ChunkerError, kind: ErrorKind, text: &str) {
+        assert!(
+            matches!(&err,ChunkerError::Io(e) if e.kind()==kind),
+            "{err:?}"
+        );
+        assert_eq!(err.to_string(), format!("I/O error: {text}"));
+    }
+
+    fn cancelled(err: ChunkerError) {
+        assert!(matches!(err, ChunkerError::Cancelled), "{err:?}");
+        assert_eq!(err.to_string(), "Operation cancelled by user");
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    enum Fault {
+        None,
+        Position,
+        Rewind,
+        Open,
+        Inspect,
+        Directory,
+        Length,
+        SourceEof,
+        ChunkEof,
+        ChunkRead,
+        ShortReads,
+        ProbeCancel,
+        ProbeError,
+        Stage,
+        OccupiedChunk,
+        OccupiedManifest,
+        Foreign,
+        Write,
+        Sync,
+        ShortWrite,
+        Limit,
+        Prepare,
+        ManifestSync,
+        BeforeSwitch,
+        RemoveManifest,
+        SecondRename,
+        Surplus,
+        Publish,
+    }
+
+    struct Source<'a> {
+        data: Cursor<&'a [u8]>,
+        fault: Fault,
+        token: Arc<AtomicBool>,
+        reads: Rc<Cell<usize>>,
+        positions: usize,
+        rewinds: usize,
+    }
+    impl Read for Source<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let n = self.reads.get() + 1;
+            assert!(n <= 32, "source read limit exceeded");
+            self.reads.set(n);
+            match self.fault {
+                Fault::ProbeCancel => {
+                    assert_eq!(buf.len(), 1);
+                    self.token.store(true, Ordering::Relaxed);
+                }
+                Fault::ProbeError if self.data.position() == self.data.get_ref().len() as u64 => {
+                    assert_eq!(buf.len(), 1);
+                    return Err(io::Error::other("probe"));
+                }
+                Fault::ShortReads if n == 1 => return Err(ErrorKind::Interrupted.into()),
+                Fault::ShortReads => return self.data.read(&mut buf[..1]),
+                Fault::SourceEof if self.data.position() == self.data.get_ref().len() as u64 => {
+                    self.token.store(true, Ordering::Relaxed)
+                }
+                _ => {}
+            }
+            self.data.read(buf)
+        }
+    }
+    impl Seek for Source<'_> {
+        fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+            match pos {
+                SeekFrom::Current(0) => {
+                    self.positions += 1;
+                    assert!(self.positions <= 4, "too many position checks");
+                    if self.fault == Fault::Position {
+                        return Err(io::Error::other("position"));
+                    }
+                }
+                SeekFrom::Start(_) => {
+                    self.rewinds += 1;
+                    assert_eq!(self.rewinds, 1, "second rewind");
+                    if self.fault == Fault::Rewind {
+                        return Err(io::Error::other("rewind"));
+                    }
+                }
+                _ => panic!("unexpected seek"),
+            }
+            self.data.seek(pos)
+        }
+    }
+
+    struct Candidate {
+        file: File,
+        fault: Fault,
+        token: Arc<AtomicBool>,
+        calls: Rc<Cell<usize>>,
+    }
+    impl Read for Candidate {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let n = self.calls.get() + 1;
+            assert!(n <= 24, "candidate read limit exceeded");
+            self.calls.set(n);
+            match self.fault {
+                Fault::ChunkRead => Err(io::Error::other("candidate")),
+                Fault::ChunkEof if n == 1 => self.file.read(&mut buf[..1]),
+                Fault::ChunkEof => {
+                    self.token.store(true, Ordering::Relaxed);
+                    Ok(0)
+                }
+                Fault::ShortReads if n == 1 => Err(ErrorKind::Interrupted.into()),
+                Fault::ShortReads => self.file.read(&mut buf[..1]),
+                _ => self.file.read(buf),
+            }
+        }
+    }
+
+    struct Writer<'a>(&'a mut File, Fault, Rc<Cell<usize>>);
+    impl Write for Writer<'_> {
+        fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+            let n = self.2.get() + 1;
+            assert!(n <= 16, "writer call limit exceeded");
+            self.2.set(n);
+            match self.1 {
+                Fault::ShortWrite => self.0.write(&data[..1]),
+                Fault::Write if n == 3 => Err(io::Error::other("write")),
+                _ => self.0.write(data),
+            }
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            self.0.flush()
+        }
+    }
+
+    struct Run {
+        root: tempfile::TempDir,
+        dir: PathBuf,
+        original: Files,
+        fault: Fault,
+        token: Arc<AtomicBool>,
+        reads: Rc<Cell<usize>>,
+        candidates: Rc<Cell<usize>>,
+        writes: Rc<Cell<usize>>,
+        opens: usize,
+        inspections: usize,
+        available: u64,
+        spaces: usize,
+        attempts: Vec<(PathBuf, usize)>,
+        syncs: usize,
+        preparations: usize,
+        install: Vec<String>,
+        reads_at_switch: Option<usize>,
+        late_cancel: bool,
+    }
+    impl Run {
+        fn new(fault: Fault) -> Self {
+            let root = tempfile::tempdir().unwrap();
+            let dir = split_with_reader_unstable(
+                &mut Cursor::new(b"abcdefgh"),
+                "file",
+                8,
+                4,
+                2,
+                root.path(),
+                None,
+                |_| {},
+            )
+            .unwrap()
+            .bundle_path;
+            verify_bundle(&dir, None, |_| {}).unwrap();
+            let original = files(&dir);
+            Self {
+                root,
+                dir,
+                original,
+                fault,
+                token: Arc::new(AtomicBool::new(false)),
+                reads: Rc::default(),
+                candidates: Rc::default(),
+                writes: Rc::default(),
+                opens: 0,
+                inspections: 0,
+                available: u64::MAX,
+                spaces: 0,
+                attempts: vec![],
+                syncs: 0,
+                preparations: 0,
+                install: vec![],
+                reads_at_switch: None,
+                late_cancel: false,
+            }
+        }
+        fn source<'a>(&self, data: &'a [u8]) -> Source<'a> {
+            Source {
+                data: Cursor::new(data),
+                fault: self.fault,
+                token: self.token.clone(),
+                reads: self.reads.clone(),
+                positions: 0,
+                rewinds: 0,
+            }
+        }
+        fn split(
+            &mut self,
+            reader: &mut Source<'_>,
+            size: u64,
+            progress: impl FnMut(ProgressEvent),
+        ) -> Result<SplitSummary, ChunkerError> {
+            let root = self.root.path().to_owned();
+            let token = self.token.clone();
+            split_with_reader_and_limit(
+                reader,
+                "file",
+                size,
+                4,
+                2,
+                &root,
+                Some(&token),
+                progress,
+                MAX_MANIFEST_BYTES,
+                clean_orphan_chunks,
+                self,
+            )
+        }
+        fn intact(&self) {
+            assert_eq!(files(&self.dir), self.original);
+            verify_bundle(&self.dir, None, |_| {}).unwrap();
+        }
+        fn stage(&self, n: usize) -> PathBuf {
+            self.dir
+                .join(format!(".chunker-stage-{}-{n}", std::process::id()))
+        }
+        fn installing(&mut self, path: &Path, fail: Fault) -> io::Result<()> {
+            self.reads_at_switch.get_or_insert(self.reads.get());
+            self.install
+                .push(path.file_name().unwrap().to_str().unwrap().to_owned());
+            if self.late_cancel {
+                self.token.store(true, Ordering::Relaxed);
+            }
+            if self.fault == fail {
+                return Err(io::Error::other("installation"));
+            }
+            Ok(())
+        }
+    }
+    impl SplitIo for Run {
+        fn open(&mut self, path: &Path) -> io::Result<File> {
+            self.opens += 1;
+            assert!(self.opens <= 3, "unexpected candidate open");
+            if self.fault == Fault::Open {
+                return Err(io::Error::other("open"));
+            }
+            File::open(path)
+        }
+        fn inspect(&mut self, file: &File) -> io::Result<Metadata> {
+            self.inspections += 1;
+            match self.fault {
+                Fault::Inspect => Err(io::Error::other("inspect")),
+                Fault::Directory => self.dir.metadata(),
+                Fault::Length => self.dir.join("manifest.json").metadata(),
+                _ => file.metadata(),
+            }
+        }
+        fn candidate(&mut self, file: File) -> impl Read {
+            Candidate {
+                file,
+                fault: self.fault,
+                token: self.token.clone(),
+                calls: self.candidates.clone(),
+            }
+        }
+        fn space(
+            &mut self,
+            dir: &Path,
+            total: u64,
+            reused: u64,
+            overhead: u64,
+        ) -> Result<(), ChunkerError> {
+            self.spaces += 1;
+            assert_eq!(dir, self.dir);
+            crate::fs_utils::check_free_space_with(dir, total, reused, overhead, |_| {
+                Ok(self.available)
+            })
+        }
+        fn create_stage(&mut self, path: &Path) -> io::Result<()> {
+            self.attempts.push((path.to_owned(), self.reads.get()));
+            assert!(self.attempts.len() <= 65, "stage attempt limit exceeded");
+            if self.fault == Fault::Stage {
+                return Err(io::Error::other("stage"));
+            }
+            fs::create_dir(path)?;
+            let child = match self.fault {
+                Fault::OccupiedChunk => "part-0001.chk.tmp",
+                Fault::OccupiedManifest => "manifest.json.tmp",
+                Fault::Foreign => "keep",
+                _ => return Ok(()),
+            };
+            fs::write(path.join(child), b"foreign")
+        }
+        fn writer<'a>(&mut self, file: &'a mut File) -> impl Write + 'a {
+            Writer(file, self.fault, self.writes.clone())
+        }
+        fn sync(&mut self, file: &File) -> io::Result<()> {
+            self.syncs += 1;
+            if self.fault == Fault::Sync && self.syncs == 2 {
+                return Err(io::Error::other("sync"));
+            }
+            file.sync_all()
+        }
+        fn prepare(
+            &mut self,
+            dir: &Path,
+            manifest: &Manifest,
+            limit: u64,
+        ) -> Result<(PathBuf, TmpFileGuard), ChunkerError> {
+            self.preparations += 1;
+            if self.fault == Fault::Prepare {
+                return Err(io::Error::other("prepare").into());
+            }
+            if self.fault == Fault::ManifestSync {
+                return crate::manifest::prepare_manifest_with_sync(dir, manifest, limit, |file| {
+                    assert_eq!(
+                        file.metadata()?.len(),
+                        serde_json::to_vec_pretty(manifest).unwrap().len() as u64
+                    );
+                    Err(io::Error::other("manifest sync"))
+                });
+            }
+            let limit = if self.fault == Fault::Limit { 1 } else { limit };
+            let result = prepare_manifest_with_limit(dir, manifest, limit)?;
+            assert_eq!(
+                bytes(&result.0),
+                serde_json::to_vec_pretty(manifest).unwrap()
+            );
+            if self.fault == Fault::BeforeSwitch {
+                for (name, expected) in &self.original {
+                    assert_eq!(bytes(&self.dir.join(name)), *expected);
+                }
+                self.token.store(true, Ordering::Relaxed);
+            }
+            Ok(result)
+        }
+        fn remove(&mut self, path: &Path) -> io::Result<()> {
+            self.installing(
+                path,
+                if path.ends_with("manifest.json") {
+                    Fault::RemoveManifest
+                } else {
+                    Fault::Surplus
+                },
+            )?;
+            fs::remove_file(path)
+        }
+        fn rename(&mut self, from: &Path, to: &Path) -> io::Result<()> {
+            if to.ends_with("part-0000.chk") {
+                self.install.push("part-0000.chk".into());
+            } else {
+                self.installing(
+                    to,
+                    if to.ends_with("manifest.json") {
+                        Fault::Publish
+                    } else {
+                        Fault::SecondRename
+                    },
+                )?;
+            }
+            fs::rename(from, to)
+        }
+    }
+
+    #[test]
+    fn short_first_pair_never_reads_candidate() {
+        let mut run = Run::new(Fault::SourceEof);
+        let mut reader = run.source(b"a");
+        let err = run
+            .split(&mut reader, 8, |_| panic!("unexpected progress"))
+            .unwrap_err();
+        assert_io(
+            err,
+            ErrorKind::UnexpectedEof,
+            "File ended prematurely: read 1 bytes, expected 8",
+        );
+        assert_eq!(
+            (
+                run.reads.get(),
+                run.opens,
+                run.candidates.get(),
+                reader.rewinds
+            ),
+            (2, 1, 0, 0)
+        );
+        assert!(run.token.load(Ordering::Relaxed));
+        run.intact();
+    }
+
+    #[test]
+    fn failed_probe_without_writes_never_stages() {
+        for (data, reads, progress) in [(&b""[..], 1, vec![]), (b"abcdefgh", 5, vec![4, 8])] {
+            let mut run = Run::new(Fault::ProbeError);
+            let mut reader = run.source(data);
+            let mut events = vec![];
+            let err = run
+                .split(&mut reader, data.len() as u64, |e| {
+                    events.push(e.bytes_processed)
+                })
+                .unwrap_err();
+            assert_io(err, ErrorKind::Other, "probe");
+            assert_eq!(events, progress);
+            assert_eq!(
+                (run.reads.get(), run.spaces, run.preparations),
+                (reads, 1, 0)
+            );
+            assert!(run.attempts.is_empty());
+            run.intact();
+        }
+    }
+
+    #[test]
+    fn root_occupant_precedes_first_stage_attempt() {
+        for (name, data, progress, reads) in [
+            ("manifest.json.tmp", &b"abcdefgh"[..], vec![4, 8], 5),
+            ("part-0001.chk.tmp", b"abcd1234", vec![4], 4),
+        ] {
+            let mut run = Run::new(Fault::Stage);
+            let mut reader = run.source(data);
+            let mut events = vec![];
+            let path = run.dir.join(name);
+            let err = run
+                .split(&mut reader, 8, |e| {
+                    events.push(e.bytes_processed);
+                    if e.bytes_processed == 4 {
+                        fs::write(&path, b"foreign").unwrap();
+                    }
+                })
+                .unwrap_err();
+            assert_io(
+                err,
+                ErrorKind::AlreadyExists,
+                &format!(
+                    "Temporary file already exists: {}. If it is a leftover from an earlier run, remove it and retry.",
+                    path.display()
+                ),
+            );
+            assert_eq!(events, progress);
+            assert_eq!((run.reads.get(), run.preparations), (reads, 0));
+            assert!(run.attempts.is_empty());
+            run.original.insert(name.into(), b"foreign".to_vec());
+            run.intact();
+        }
+    }
+
+    #[test]
+    fn install_checks_surplus_type_before_removal() {
+        // Supply an inventory directly, without a live filesystem swap.
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("part-10000.chk");
+        fs::create_dir(&path).unwrap();
+        let members = Members {
+            manifest: false,
+            chunks: BTreeMap::from([(10000, 4)]),
+        };
+        let tmp = root.path().join("prepared");
+        fs::write(&tmp, b"prepared").unwrap();
+        let err = install(
+            root.path(),
+            &members,
+            0,
+            &mut [],
+            (tmp.clone(), TmpFileGuard::new(tmp)),
+            &mut Disk,
+        )
+        .unwrap_err();
+        assert_io(
+            err.into(),
+            ErrorKind::InvalidData,
+            &format!(
+                "Split bundle member must be a regular file: {}",
+                path.display()
+            ),
+        );
+        assert!(path.symlink_metadata().unwrap().is_dir());
+        assert_eq!(fs::read_dir(root.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn comparison_stops_on_short_source_before_candidate_and_cancellation() {
+        let mut run = Run::new(Fault::SourceEof);
+        let mut reader = run.source(b"abcdefg");
+        let mut events = vec![];
+        let err = run
+            .split(&mut reader, 8, |e| events.push(e.bytes_processed))
+            .unwrap_err();
+        assert_io(
+            err,
+            ErrorKind::UnexpectedEof,
+            "File ended prematurely: read 7 bytes, expected 8",
+        );
+        assert_eq!(events, [4]);
+        assert_eq!(
+            (run.reads.get(), run.candidates.get(), reader.rewinds),
+            (5, 3, 0)
+        );
+        assert!(run.token.load(Ordering::Relaxed));
+        assert_eq!(run.spaces, 0);
+        assert!(run.attempts.is_empty());
+        run.intact();
+    }
+
+    #[test]
+    fn comparison_stops_on_short_candidate_before_cancellation() {
+        let mut run = Run::new(Fault::ChunkEof);
+        let mut reader = run.source(b"abcdefgh");
+        let err = run
+            .split(&mut reader, 8, |_| panic!("unexpected progress"))
+            .unwrap_err();
+        assert_io(
+            err,
+            ErrorKind::UnexpectedEof,
+            &format!(
+                "Chunk ended prematurely: {}",
+                run.dir.join("part-0000.chk").display()
+            ),
+        );
+        assert_eq!(
+            (run.reads.get(), run.candidates.get(), reader.rewinds),
+            (1, 2, 0)
+        );
+        assert!(run.token.load(Ordering::Relaxed));
+        assert_eq!(run.spaces, 0);
+        assert!(run.attempts.is_empty());
+        run.intact();
+    }
+
+    #[test]
+    fn comparison_errors_stop_before_space() {
+        use Fault::*;
+        for (fault, text, opens, inspections, reads, rewinds) in [
+            (Position, "position", 0, 0, 0, 0),
+            (Open, "open", 1, 0, 0, 0),
+            (Inspect, "inspect", 1, 1, 0, 0),
+            (
+                Directory,
+                "Split bundle member must be a regular file",
+                1,
+                1,
+                0,
+                0,
+            ),
+            (Length, "Chunk size changed before comparison", 1, 1, 0, 0),
+            (ChunkRead, "candidate", 1, 1, 1, 0),
+            (Rewind, "rewind", 1, 1, 1, 1),
+        ] {
+            let mut run = Run::new(fault);
+            let mut reader = run.source(b"12345678");
+            let err = run
+                .split(&mut reader, 8, |_| panic!("unexpected progress"))
+                .unwrap_err();
+            if matches!(fault, Length | Directory) {
+                assert_io(
+                    err,
+                    ErrorKind::InvalidData,
+                    &format!("{text}: {}", run.dir.join("part-0000.chk").display()),
+                );
+            } else {
+                assert_io(err, ErrorKind::Other, text);
+            }
+            assert_eq!(
+                (reader.positions, reader.rewinds, run.opens, run.inspections),
+                (1, rewinds, opens, inspections)
+            );
+            assert_eq!(
+                (run.reads.get(), run.candidates.get(), run.spaces),
+                (reads, reads, 0)
+            );
+            assert!(run.attempts.is_empty());
+            run.intact();
+        }
+    }
+
+    #[test]
+    fn interrupted_short_pairs_and_last_reuse_cancel() {
+        let mut run = Run::new(Fault::ShortReads);
+        let mut reader = run.source(b"abcdefgh");
+        let token = run.token.clone();
+        let mut events = vec![];
+        let err = run
+            .split(&mut reader, 8, |e| {
+                events.push(e.bytes_processed);
+                if e.bytes_processed == 8 {
+                    token.store(true, Ordering::Relaxed);
+                }
+            })
+            .unwrap_err();
+        cancelled(err);
+        assert_eq!(events, [4, 8]);
+        assert_eq!(
+            (run.reads.get(), run.candidates.get(), reader.rewinds),
+            (9, 9, 0)
+        );
+        assert_eq!(run.spaces, 0);
+        assert!(run.attempts.is_empty());
+        run.intact();
+    }
+
+    #[test]
+    fn replacement_space_boundary() {
+        for (data, total, remaining, reads) in [
+            (&b""[..], 0, 0, 0),
+            (b"abcdefgh", 8, 0, 4),
+            (b"abcd1234", 8, 4, 3),
+            (b"12345678", 8, 8, 1),
+            (b"", 32000, 32000, 0),
+        ] {
+            for short in [true, false] {
+                let mut run = Run::new(Fault::None);
+                let mut reader = run.source(data);
+                let mut manifest = crate::load_manifest(&run.dir).unwrap();
+                manifest.original_file.size_bytes = total;
+                manifest.total_chunks = (total / 4) as usize;
+                manifest.chunks = (0..manifest.total_chunks)
+                    .map(|index| ChunkInfo {
+                        index,
+                        file_name: format!("part-{index:04}.chk"),
+                        size_bytes: 4,
+                        blake3: "0".repeat(64),
+                    })
+                    .collect();
+                let len = serde_json::to_vec_pretty(&manifest).unwrap().len() as u64;
+                if total == 32000 {
+                    assert!(len > 1_048_576);
+                    // Absent chunk zero ends comparison without reading.
+                    fs::remove_file(run.dir.join("part-0000.chk")).unwrap();
+                    run.original.remove("part-0000.chk");
+                }
+                let required = remaining + len + 1_048_576;
+                let available = required - u64::from(short);
+                run.available = available;
+                let result = run.split(&mut reader, total, |_| {});
+                assert_eq!(run.spaces, 1);
+                if short {
+                    let err = result.unwrap_err();
+                    assert!(
+                        matches!(&err,ChunkerError::InsufficientSpace{required:r,available:a,target} if *r==required && *a==available && *target==run.dir)
+                    );
+                    assert_eq!(
+                        err.to_string(),
+                        format!(
+                            "Insufficient disk space on {}: required {required} bytes, available {available} bytes",
+                            run.dir.display()
+                        )
+                    );
+                    assert_eq!(run.reads.get(), reads);
+                } else if total == 32000 {
+                    assert_io(
+                        result.unwrap_err(),
+                        ErrorKind::UnexpectedEof,
+                        "File ended prematurely: read 0 bytes, expected 32000",
+                    );
+                    assert_eq!(run.reads.get(), 1);
+                } else {
+                    result.unwrap();
+                    verify_bundle(&run.dir, None, |_| {}).unwrap();
+                    continue;
+                }
+                assert!(run.attempts.is_empty());
+                assert_eq!(files(&run.dir), run.original);
+                if total != 32000 {
+                    run.intact();
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn stage_is_lazy_and_exclusive() {
+        for (data, first, reads) in [
+            (&b""[..], 1, 1),
+            (b"abcdefgh", 5, 5),
+            (b"12345678", 2, 6),
+            (b"abcd1234", 4, 6),
+        ] {
+            let mut run = Run::new(Fault::None);
+            fs::write(run.stage(0), b"file").unwrap();
+            fs::create_dir(run.stage(1)).unwrap();
+            fs::write(run.stage(1).join("keep"), b"dir").unwrap();
+            let mut reader = run.source(data);
+            let result = run.split(&mut reader, data.len() as u64, |_| {}).unwrap();
+            assert_eq!(
+                run.attempts,
+                [
+                    (run.stage(0), first),
+                    (run.stage(1), first),
+                    (run.stage(2), first)
+                ]
+            );
+            assert_eq!(run.reads.get(), reads);
+            assert_eq!(bytes(&run.stage(0)), b"file");
+            assert_eq!(bytes(&run.stage(1).join("keep")), b"dir");
+            assert_eq!(
+                run.stage(2).symlink_metadata().unwrap_err().kind(),
+                ErrorKind::NotFound
+            );
+            verify_bundle(&result.bundle_path, None, |_| {}).unwrap();
+        }
+    }
+
+    #[test]
+    fn stage_exhaustion_and_non_collision() {
+        for fault in [Fault::None, Fault::Stage] {
+            let mut run = Run::new(fault);
+            let count = if fault == Fault::None { 64 } else { 1 };
+            if count == 64 {
+                for n in 0..64 {
+                    fs::write(run.stage(n), b"keep").unwrap();
+                }
+            }
+            let before = files(&run.dir);
+            let mut reader = run.source(b"12345678");
+            let err = run
+                .split(&mut reader, 8, |_| panic!("unexpected progress"))
+                .unwrap_err();
+            if count == 64 {
+                let expected = fs::create_dir(run.stage(63)).unwrap_err();
+                assert!(
+                    matches!(&err,ChunkerError::Io(e) if e.raw_os_error()==expected.raw_os_error())
+                );
+                assert_io(err, ErrorKind::AlreadyExists, &expected.to_string());
+            } else {
+                assert_io(err, ErrorKind::Other, "stage");
+            }
+            assert_eq!(
+                run.attempts,
+                (0..count).map(|i| (run.stage(i), 2)).collect::<Vec<_>>()
+            );
+            assert_eq!(files(&run.dir), before);
+            verify_bundle(&run.dir, None, |_| {}).unwrap();
+        }
+    }
+
+    #[test]
+    fn stage_foreign_children_survive_cleanup() {
+        for (fault, child) in [
+            (Fault::OccupiedChunk, "part-0001.chk.tmp"),
+            (Fault::OccupiedManifest, "manifest.json.tmp"),
+            (Fault::Foreign, "keep"),
+        ] {
+            let mut run = Run::new(fault);
+            let mut reader = run.source(b"12345678");
+            let mut events = vec![];
+            let result = run.split(&mut reader, 8, |e| events.push(e.bytes_processed));
+            let path = run.stage(0).join(child);
+            if fault == Fault::Foreign {
+                result.unwrap();
+                assert_eq!(bytes(&run.dir.join("part-0000.chk")), b"1234");
+            } else {
+                assert_io(
+                    result.unwrap_err(),
+                    ErrorKind::AlreadyExists,
+                    &format!(
+                        "Temporary file already exists: {}. If it is a leftover from an earlier run, remove it and retry.",
+                        path.display()
+                    ),
+                );
+                for (name, expected) in &run.original {
+                    assert_eq!(bytes(&run.dir.join(name)), *expected);
+                }
+            }
+            assert_eq!(
+                events,
+                if fault == Fault::OccupiedChunk {
+                    vec![2, 4]
+                } else {
+                    vec![2, 4, 6, 8]
+                }
+            );
+            assert_eq!(
+                files(&run.stage(0)),
+                BTreeMap::from([(child.into(), b"foreign".to_vec())])
+            );
+            verify_bundle(&run.dir, None, |_| {}).unwrap();
+        }
+    }
+
+    #[test]
+    fn failed_writes_sync_and_manifest_preparation() {
+        for (fault, message, progress, syncs, preparations) in [
+            (Fault::Write, "write", vec![2, 4], 1, 0),
+            (Fault::Sync, "sync", vec![2, 4, 6], 2, 0),
+            (Fault::Prepare, "prepare", vec![2, 4, 6, 8], 2, 1),
+            (Fault::ManifestSync, "manifest sync", vec![2, 4, 6, 8], 2, 1),
+            (Fault::Limit, "limit", vec![2, 4, 6, 8], 2, 1),
+        ] {
+            let mut run = Run::new(fault);
+            let mut reader = run.source(b"12345678");
+            let mut events = vec![];
+            let err = run
+                .split(&mut reader, 8, |e| events.push(e.bytes_processed))
+                .unwrap_err();
+            if fault == Fault::Limit {
+                assert!(matches!(err, ChunkerError::InvalidManifest(_)));
+                assert_eq!(
+                    err.to_string(),
+                    "Invalid manifest: Manifest exceeds the 33554432-byte size limit"
+                );
+            } else {
+                assert_io(err, ErrorKind::Other, message);
+            }
+            assert_eq!(events, progress);
+            assert_eq!((run.syncs, run.preparations), (syncs, preparations));
+            assert!(run.install.is_empty());
+            run.intact();
+        }
+    }
+
+    #[test]
+    fn staged_files_cleaned_on_unwind_and_mid_chunk_cancel() {
+        for unwind in [false, true] {
+            let mut run = Run::new(Fault::None);
+            let mut reader = run.source(b"12345678");
+            let token = run.token.clone();
+            let mut progress = vec![];
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                run.split(&mut reader, 8, |e| {
+                    progress.push(e.bytes_processed);
+                    if e.bytes_processed == 6 {
+                        if unwind {
+                            panic!("stop while writing");
+                        }
+                        token.store(true, Ordering::Relaxed);
+                    }
+                })
+            }));
+            if unwind {
+                assert_eq!(
+                    result.unwrap_err().downcast_ref::<&str>(),
+                    Some(&"stop while writing")
+                );
+            } else {
+                cancelled(result.unwrap().unwrap_err());
+            }
+            assert_eq!(progress, [2, 4, 6]);
+            assert_eq!((run.reads.get(), run.syncs, run.preparations), (4, 1, 0));
+            run.intact();
+        }
+    }
+
+    #[test]
+    fn final_write_cancel_precedes_manifest_but_not_probe() {
+        for fault in [Fault::None, Fault::ProbeError] {
+            let mut run = Run::new(fault);
+            let mut reader = run.source(b"12345678");
+            let token = run.token.clone();
+            let mut events = vec![];
+            let err = run
+                .split(&mut reader, 8, |e| {
+                    events.push(e.bytes_processed);
+                    if e.bytes_processed == 8 {
+                        token.store(true, Ordering::Relaxed);
+                    }
+                })
+                .unwrap_err();
+            if fault == Fault::ProbeError {
+                assert_io(err, ErrorKind::Other, "probe");
+            } else {
+                cancelled(err);
+            }
+            assert_eq!(events, [2, 4, 6, 8]);
+            assert_eq!((run.reads.get(), run.preparations), (6, 0));
+            assert!(run.install.is_empty());
+            run.intact();
+        }
+    }
+
+    #[test]
+    fn empty_probe_cancellation_before_cleanup_or_stage() {
+        for fresh in [true, false] {
+            let mut run = Run::new(Fault::ProbeCancel);
+            if fresh {
+                for name in run.original.keys() {
+                    fs::remove_file(run.dir.join(name)).unwrap();
+                }
+            }
+            let before = files(&run.dir);
+            let mut reader = run.source(b"");
+            let token = run.token.clone();
+            let root = run.root.path().to_owned();
+            let mut cleanups = 0;
+            let err = split_with_reader_and_limit(
+                &mut reader,
+                "file",
+                0,
+                4,
+                2,
+                &root,
+                Some(&token),
+                |_| panic!("unexpected progress"),
+                MAX_MANIFEST_BYTES,
+                |_, _| {
+                    cleanups += 1;
+                    Ok(())
+                },
+                &mut run,
+            )
+            .unwrap_err();
+            cancelled(err);
+            assert_eq!(
+                (run.reads.get(), run.spaces, cleanups, run.preparations),
+                (1, 1, 0, 0)
+            );
+            assert!(run.attempts.is_empty());
+            assert_eq!(files(&run.dir), before);
+            if !fresh {
+                run.intact();
+            }
+        }
+    }
+
+    #[test]
+    fn cancellation_after_manifest_close() {
+        for data in [&b"12345678"[..], b"", b"abcdefgh"] {
+            let mut run = Run::new(Fault::BeforeSwitch);
+            let mut reader = run.source(data);
+            let mut events = vec![];
+            let err = run
+                .split(&mut reader, data.len() as u64, |e| {
+                    events.push(e.bytes_processed)
+                })
+                .unwrap_err();
+            cancelled(err);
+            assert_eq!(
+                events,
+                match data {
+                    b"" => vec![],
+                    b"abcdefgh" => vec![4, 8],
+                    _ => vec![2, 4, 6, 8],
+                }
+            );
+            assert_eq!(run.preparations, 1);
+            assert!(run.install.is_empty());
+            run.intact();
+        }
+    }
+
+    #[test]
+    fn installation_order_and_failures_win_over_late_cancel() {
+        use Fault::{Publish, RemoveManifest, SecondRename, ShortWrite, Surplus};
+        let order = [
+            "manifest.json",
+            "part-0000.chk",
+            "part-0001.chk",
+            "part-10000.chk",
+            "manifest.json",
+        ];
+        for (fault, steps) in [
+            (RemoveManifest, 1),
+            (SecondRename, 3),
+            (Surplus, 4),
+            (Publish, 5),
+            (ShortWrite, 5),
+        ] {
+            let mut run = Run::new(fault);
+            run.late_cancel = true;
+            fs::write(run.dir.join("part-10000.chk"), b"extra").unwrap();
+            let mut expected = files(&run.dir);
+            let mut reader = run.source(b"12345678");
+            let mut events = vec![];
+            let result = run.split(&mut reader, 8, |e| events.push(e.bytes_processed));
+            assert_eq!(events, [2, 4, 6, 8]);
+            assert_eq!(run.install, order[..steps]);
+            assert!(run.token.load(Ordering::Relaxed));
+            assert_eq!(run.reads_at_switch, Some(6));
+            assert_eq!(run.reads.get(), 6);
+            assert_eq!((run.syncs, run.preparations), (2, 1));
+            if steps > 1 {
+                expected.remove("manifest.json");
+                expected.insert(order[1].into(), b"1234".to_vec());
+            }
+            if steps > 3 {
+                expected.insert(order[2].into(), b"5678".to_vec());
+            }
+            if steps > 4 {
+                expected.remove(order[3]);
+            }
+            if fault == ShortWrite {
+                assert_eq!(result.unwrap().reused_chunks, 0);
+                assert_eq!(run.writes.get(), 8);
+                expected.insert(
+                    "manifest.json".into(),
+                    bytes(&run.dir.join("manifest.json")),
+                );
+            } else {
+                assert_io(result.unwrap_err(), ErrorKind::Other, "installation");
+            }
+            assert_eq!(files(&run.dir), expected);
+            if fault == RemoveManifest || fault == ShortWrite {
+                verify_bundle(&run.dir, None, |_| {}).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn empty_orphan_cancellation_boundary() {
+        for before in [true, false] {
+            let mut run = Run::new(if before {
+                Fault::BeforeSwitch
+            } else {
+                Fault::None
+            });
+            for name in run.original.keys() {
+                fs::remove_file(run.dir.join(name)).unwrap();
+            }
+            fs::write(run.dir.join("part-0099.chk"), b"orphan").unwrap();
+            run.original = files(&run.dir);
+            run.late_cancel = !before;
+            let mut reader = run.source(b"");
+            let result = run.split(&mut reader, 0, |_| panic!("unexpected progress"));
+            assert_eq!((run.reads.get(), run.preparations), (1, 1));
+            assert!(run.token.load(Ordering::Relaxed));
+            if before {
+                cancelled(result.unwrap_err());
+                assert!(run.install.is_empty());
+                assert_eq!(files(&run.dir), run.original);
+            } else {
+                assert_eq!(run.install, ["part-0099.chk", "manifest.json"]);
+                result.unwrap();
+                assert_eq!(files(&run.dir).len(), 1);
+                verify_bundle(&run.dir, None, |_| {}).unwrap();
+            }
+        }
+    }
 
     fn assert_non_file_refused(input: &Path, output: &Path, expected_calls: usize) {
         let mut opens = 0;
@@ -737,8 +2097,6 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let bundle_dir = dir.path().join("zero_pre_save.bin.chunks");
         std::fs::create_dir(&bundle_dir).unwrap();
-        let orphan = bundle_dir.join("part-0099.chk");
-        std::fs::write(&orphan, b"orphan").unwrap();
         let token = Arc::new(AtomicBool::new(false));
         let mut reader = EmptyProbeReader::default();
 
@@ -756,12 +2114,12 @@ mod tests {
                 assert_eq!(path, bundle_dir);
                 assert_eq!(start_index, 0);
                 assert!(!token.load(Ordering::Relaxed));
-                assert!(orphan.is_file(), "cleanup must receive the orphan");
+                assert!(files(path).is_empty());
                 clean_orphan_chunks(path, start_index)?;
-                assert!(!orphan.exists(), "cleanup must remove the orphan");
                 token.store(true, Ordering::Relaxed);
                 Ok(())
             },
+            &mut Disk,
         );
 
         let error =
@@ -769,7 +2127,7 @@ mod tests {
         assert!(matches!(error, ChunkerError::Cancelled), "{error:?}");
         assert_eq!(error.to_string(), "Operation cancelled by user");
         assert_eq!(reader.read_calls, 1);
-        assert!(!orphan.exists());
+        assert!(token.load(Ordering::Relaxed));
         assert!(!bundle_dir.join("manifest.json").exists());
         assert!(!bundle_dir.join("manifest.json.tmp").exists());
     }
@@ -825,6 +2183,7 @@ mod tests {
             |_| progress_over += 1,
             exact_len - 1,
             clean_orphan_chunks,
+            &mut Disk,
         );
         match err_res {
             Err(ref err @ ChunkerError::InvalidManifest(_)) => {
@@ -853,6 +2212,7 @@ mod tests {
             |_| {},
             exact_len,
             clean_orphan_chunks,
+            &mut Disk,
         )
         .expect("exact injected limit split must succeed");
 

@@ -1,5 +1,6 @@
 mod common;
 
+use std::fs;
 use std::io::{Cursor, ErrorKind, Read, Seek};
 use std::path::Path;
 use std::sync::Arc;
@@ -382,52 +383,420 @@ fn test_startup_removes_stale_manifest_and_stale_tmp_files() {
     assert_eq!(loaded.original_file.size_bytes, 14);
 }
 
-#[test]
-fn test_startup_manifest_removal_propagates_non_not_found_error() {
-    let temp = common::make_temp_dir();
-    let bundle_dir = temp.path().join("locked.bin.chunks");
-    std::fs::create_dir_all(&bundle_dir).unwrap();
-
-    // Create a directory named manifest.json inside bundle_dir.
-    // std::fs::remove_file on a directory fails with an error other than NotFound.
-    let manifest_dir = bundle_dir.join("manifest.json");
-    std::fs::create_dir(&manifest_dir).unwrap();
-
-    let mut reader = Cursor::new(b"payload");
-    let res = split_with_reader_unstable(
-        &mut reader,
-        "locked.bin",
-        7,
-        1024,
-        1024,
-        temp.path(),
-        None,
-        |_| {},
+fn check_io(err: ChunkerError, kind: ErrorKind, text: String) {
+    assert!(
+        matches!(&err,ChunkerError::Io(e) if e.kind()==kind),
+        "{err:?}"
     );
+    assert_eq!(err.to_string(), format!("I/O error: {text}"));
+}
 
-    match res {
-        Err(ChunkerError::Io(err)) => {
-            assert_ne!(
-                err.kind(),
-                std::io::ErrorKind::NotFound,
-                "error must not be NotFound"
-            );
+fn refused(root: &Path, kind: ErrorKind, text: String) {
+    let err = split_with_reader_unstable(
+        &mut StrictZeroIoReader,
+        "check",
+        8,
+        4,
+        4,
+        root,
+        None,
+        |_| panic!("unexpected progress before refusal"),
+    )
+    .unwrap_err();
+    check_io(err, kind, text);
+}
+
+fn check_member(root: &Path, member: &Path) {
+    let dir = root.join("check.chunks");
+    fs::write(dir.join("manifest.json.tmp"), b"sentinel").unwrap();
+    let before = snapshot_bundle_dir(&dir);
+    refused(
+        root,
+        ErrorKind::InvalidData,
+        format!(
+            "Split bundle member must be a regular file: {}",
+            member.display()
+        ),
+    );
+    assert_eq!(snapshot_bundle_dir(&dir), before);
+}
+
+#[test]
+fn directories_refused_before_cleanup() {
+    for name in ["manifest.json", "part-0001.chk", "part-10000.chk"] {
+        let temp = common::make_temp_dir();
+        let member = temp.path().join("check.chunks").join(name);
+        fs::create_dir_all(&member).unwrap();
+        fs::write(member.join("keep"), b"untouched").unwrap();
+        check_member(temp.path(), &member);
+        assert_eq!(read_file_content(&member.join("keep")), b"untouched");
+    }
+}
+
+#[test]
+fn fresh_stale_temps_only() {
+    let temp = common::make_temp_dir();
+    let dir = temp.path().join("check.chunks");
+    fs::create_dir(&dir).unwrap();
+    for name in ["part-00009.chk", "part-9.chk.tmp", "notes"] {
+        fs::write(dir.join(name), b"keep").unwrap();
+    }
+    let mut expected = snapshot_bundle_dir(&dir);
+    for name in [
+        "manifest.json.tmp",
+        "part-0000.chk.tmp",
+        "part-10000.chk.tmp",
+    ] {
+        fs::write(dir.join(name), b"stale").unwrap();
+    }
+    let token = Arc::new(AtomicBool::new(false));
+    let mut reader = common::BoundedReader::new(Cursor::new(b"abcdefgh"), 1);
+    let err = split_with_reader_unstable(
+        &mut reader,
+        "check",
+        8,
+        4,
+        4,
+        temp.path(),
+        Some(&token),
+        |e| {
+            assert_eq!(e.bytes_processed, 4);
+            token.store(true, Ordering::Relaxed);
+        },
+    )
+    .unwrap_err();
+    assert_cancelled(err);
+    expected.insert(
+        "part-0000.chk".into(),
+        BundleEntrySnapshot::File(b"abcd".to_vec()),
+    );
+    assert_eq!(snapshot_bundle_dir(&dir), expected);
+}
+
+fn resolves(path: &Path) -> bool {
+    match path.symlink_metadata() {
+        Ok(_) => true,
+        Err(e) if e.kind() == ErrorKind::NotFound => false,
+        Err(e) => panic!("lookup failed: {e}"),
+    }
+}
+
+#[test]
+fn member_case_uses_actual_directory_lookup() {
+    for name in ["manifest.json", "part-0001.chk", "part-10000.chk"] {
+        for mixed in [false, true] {
+            let temp = common::make_temp_dir();
+            let dir = temp.path().join("check.chunks");
+            fs::create_dir(&dir).unwrap();
+            let alias = dir.join(name.to_ascii_uppercase());
+            let canonical = dir.join(name);
+            fs::write(&alias, b"other").unwrap();
+            if mixed {
+                fs::write(dir.join("part-0000.chk"), b"abcd").unwrap();
+            }
+            fs::write(dir.join("manifest.json.tmp"), b"stale").unwrap();
+            let before = snapshot_bundle_dir(&dir);
+            if resolves(&canonical) {
+                refused(
+                    temp.path(),
+                    ErrorKind::AlreadyExists,
+                    format!(
+                        "Split bundle filename conflicts with an existing entry: {}",
+                        canonical.display()
+                    ),
+                );
+                assert_eq!(snapshot_bundle_dir(&dir), before);
+                fs::remove_file(&alias).unwrap();
+                fs::create_dir(&alias).unwrap();
+                check_member(temp.path(), &canonical);
+            } else {
+                if mixed {
+                    fs::hard_link(&alias, &canonical).unwrap();
+                }
+                let mut reader = common::BoundedReader::new(Cursor::new(b"abcdefgh"), 5);
+                let result = split_with_reader_unstable(
+                    &mut reader,
+                    "check",
+                    8,
+                    4,
+                    4,
+                    temp.path(),
+                    None,
+                    |_| {},
+                )
+                .unwrap();
+                assert_eq!(result.reused_chunks, usize::from(mixed));
+                assert_eq!(read_file_content(&alias), b"other");
+                chunker_core::verify_bundle(&dir, None, |_| {}).unwrap();
+            }
         }
-        other => panic!("expected ChunkerError::Io, got {other:?}"),
     }
+}
 
-    // Assert no chunk file and no .tmp file was written
-    for entry in std::fs::read_dir(&bundle_dir).unwrap().flatten() {
-        let name = entry.file_name().to_string_lossy().to_string();
-        assert!(
-            !name.ends_with(".chk"),
-            "found chunk file {name} when startup failed"
-        );
-        assert!(
-            !name.ends_with(".tmp"),
-            "found temporary file {name} when startup failed"
+#[cfg(any(unix, windows))]
+fn link(target: &Path, path: &Path, directory: bool) -> bool {
+    #[cfg(unix)]
+    let result = {
+        let _ = directory;
+        std::os::unix::fs::symlink(target, path)
+    };
+    #[cfg(windows)]
+    let result = if directory {
+        std::os::windows::fs::symlink_dir(target, path)
+    } else {
+        std::os::windows::fs::symlink_file(target, path)
+    };
+    created_link(result, path)
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn linked_roots_members_and_surplus() {
+    for name in ["", "manifest.json", "part-0000.chk", "part-10000.chk"] {
+        for broken in [false, true] {
+            let temp = common::make_temp_dir();
+            let outside = temp.path().join("outside");
+            let dir = temp.path().join("check.chunks");
+            let root = name.is_empty();
+            let path = if root {
+                dir.clone()
+            } else {
+                fs::create_dir(&dir).unwrap();
+                dir.join(name)
+            };
+            if !broken {
+                if root {
+                    fs::create_dir(&outside).unwrap();
+                    fs::write(outside.join("manifest.json.tmp"), b"keep").unwrap();
+                } else {
+                    fs::write(&outside, b"keep").unwrap();
+                }
+            }
+            if !link(&outside, &path, root) {
+                return;
+            }
+            let target = fs::read_link(&path).unwrap();
+            if root {
+                refused(
+                    temp.path(),
+                    ErrorKind::InvalidData,
+                    format!(
+                        "Split bundle directory must not be a link: {}",
+                        dir.display()
+                    ),
+                );
+            } else {
+                check_member(temp.path(), &path);
+            }
+            assert_eq!(fs::read_link(&path).unwrap(), target);
+            if broken {
+                assert!(!resolves(&outside));
+            } else if root {
+                assert_eq!(snapshot_bundle_dir(&outside).len(), 1);
+                assert_eq!(
+                    read_file_content(&outside.join("manifest.json.tmp")),
+                    b"keep"
+                );
+            } else {
+                assert_eq!(read_file_content(&outside), b"keep");
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn junction_root_and_members() {
+    for name in ["", "manifest.json", "part-0000.chk", "part-10000.chk"] {
+        let temp = common::make_temp_dir();
+        let dir = temp.path().join("check.chunks");
+        let outside = temp.path().join("outside");
+        fs::create_dir(&outside).unwrap();
+        fs::write(outside.join("manifest.json.tmp"), b"keep").unwrap();
+        let path = if name.is_empty() {
+            dir.clone()
+        } else {
+            fs::create_dir(&dir).unwrap();
+            dir.join(name)
+        };
+        let result = std::process::Command::new("cmd")
+            .args(["/D", "/C", "mklink", "/J"])
+            .arg(&path)
+            .arg(&outside)
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{result:?}");
+        let target = fs::read_link(&path).unwrap();
+        if name.is_empty() {
+            refused(
+                temp.path(),
+                ErrorKind::InvalidData,
+                format!(
+                    "Split bundle directory must not be a link: {}",
+                    dir.display()
+                ),
+            );
+        } else {
+            check_member(temp.path(), &path);
+        }
+        assert_eq!(fs::read_link(&path).unwrap(), target);
+        assert_eq!(snapshot_bundle_dir(&outside).len(), 1);
+        assert_eq!(
+            read_file_content(&outside.join("manifest.json.tmp")),
+            b"keep"
         );
     }
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn linked_selected_parent_and_unused_temp() {
+    let temp = common::make_temp_dir();
+    let out = temp.path().join("output");
+    let parent = temp.path().join("parent");
+    let dir = out.join("check.chunks");
+    fs::create_dir_all(&dir).unwrap();
+    if !link(&out, &parent, true) {
+        return;
+    }
+    let target = temp.path().join("external");
+    fs::write(&target, b"keep").unwrap();
+    let unused = dir.join("part-0000.chk.tmp");
+    if !link(&target, &unused, false) {
+        return;
+    }
+    let original = fs::read_link(&unused).unwrap();
+    fs::write(dir.join("part-0000.chk"), b"abcd").unwrap();
+    let mut reader = common::BoundedReader::new(Cursor::new(b"abcd"), 2);
+    let result =
+        split_with_reader_unstable(&mut reader, "check", 4, 4, 4, &parent, None, |_| {}).unwrap();
+    assert_eq!(result.reused_chunks, 1);
+    assert_eq!(result.bundle_path, parent.join("check.chunks"));
+    chunker_core::verify_bundle(&dir, None, |_| {}).unwrap();
+    assert_eq!(fs::read_link(&unused).unwrap(), original);
+    assert_eq!(read_file_content(&target), b"keep");
+}
+
+#[test]
+fn replacement_root_temp_occupants() {
+    for name in ["part-0001.chk.tmp", "manifest.json.tmp"] {
+        for kind in ["regular", "directory", "alias", "link"] {
+            let temp = common::make_temp_dir();
+            let dir = temp.path().join("check.chunks");
+            fs::create_dir(&dir).unwrap();
+            fs::write(dir.join("part-0000.chk"), b"abcd").unwrap();
+            fs::write(dir.join("manifest.json"), b"old").unwrap();
+            let path = dir.join(name);
+            let target = temp.path().join("external");
+            fs::write(&target, b"keep").unwrap();
+            let mut expected = snapshot_bundle_dir(&dir);
+            let occupied = if kind == "alias" {
+                dir.join(name.to_ascii_uppercase())
+            } else {
+                path.clone()
+            };
+            let mut reader = common::BoundedReader::new(Cursor::new(b"abcdefgh"), 3);
+            let mut progress = vec![];
+            let mut skipped = false;
+            let result =
+                split_with_reader_unstable(&mut reader, "check", 8, 4, 4, temp.path(), None, |e| {
+                    progress.push(e.bytes_processed);
+                    if e.bytes_processed != 4 {
+                        return;
+                    }
+                    match kind {
+                        "directory" => fs::create_dir(&occupied).unwrap(),
+                        "link" => {
+                            #[cfg(any(unix, windows))]
+                            {
+                                skipped = !link(&target, &occupied, false);
+                            }
+                            #[cfg(not(any(unix, windows)))]
+                            {
+                                skipped = true;
+                            }
+                        }
+                        _ => fs::write(&occupied, b"foreign").unwrap(),
+                    }
+                    let occupant = match kind {
+                        "directory" => BundleEntrySnapshot::Dir,
+                        "link" => BundleEntrySnapshot::Other,
+                        _ => BundleEntrySnapshot::File(b"foreign".to_vec()),
+                    };
+                    expected.insert(
+                        occupied.file_name().unwrap().to_str().unwrap().into(),
+                        occupant,
+                    );
+                });
+            if skipped {
+                continue;
+            }
+            let manifest = name.starts_with("manifest");
+            if kind == "alias" && !resolves(&path) {
+                result.unwrap();
+                assert_eq!(read_file_content(&occupied), b"foreign");
+                chunker_core::verify_bundle(&dir, None, |_| {}).unwrap();
+                continue;
+            }
+            if kind == "regular" || kind == "alias" {
+                check_io(
+                    result.unwrap_err(),
+                    ErrorKind::AlreadyExists,
+                    format!(
+                        "Temporary file already exists: {}. If it is a leftover from an earlier run, remove it and retry.",
+                        path.display()
+                    ),
+                );
+            } else {
+                check_io(
+                    result.unwrap_err(),
+                    ErrorKind::InvalidData,
+                    format!(
+                        "Split temporary path is not a regular file: {}",
+                        path.display()
+                    ),
+                );
+            }
+            assert_eq!(progress, if manifest { vec![4, 8] } else { vec![4] });
+            assert_eq!(reader.calls(), if manifest { 3 } else { 2 });
+            assert_eq!(snapshot_bundle_dir(&dir), expected);
+            if kind == "link" {
+                assert_eq!(fs::read_link(&path).unwrap(), target);
+            }
+            assert_eq!(read_file_content(&target), b"keep");
+        }
+    }
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn old_stage_link_is_never_adopted() {
+    let temp = common::make_temp_dir();
+    let dir = temp.path().join("check.chunks");
+    let outside = temp.path().join("other");
+    fs::create_dir(&dir).unwrap();
+    fs::create_dir(&outside).unwrap();
+    fs::write(dir.join("manifest.json"), b"old").unwrap();
+    fs::write(outside.join("keep"), b"foreign").unwrap();
+    let old = dir.join(format!(".chunker-stage-{}-0", std::process::id()));
+    if !link(&outside, &old, true) {
+        return;
+    }
+    let target = fs::read_link(&old).unwrap();
+    let before = snapshot_bundle_dir(&outside);
+    let mut reader = common::BoundedReader::new(Cursor::new(b"abcd"), 2);
+    split_with_reader_unstable(&mut reader, "check", 4, 4, 4, temp.path(), None, |_| {
+        assert_eq!(snapshot_bundle_dir(&outside), before);
+        assert!(
+            dir.join(format!(".chunker-stage-{}-1", std::process::id()))
+                .is_dir()
+        );
+    })
+    .unwrap();
+    assert_eq!(fs::read_link(&old).unwrap(), target);
+    assert_eq!(snapshot_bundle_dir(&outside), before);
+    assert_eq!(snapshot_bundle_dir(&dir).len(), 3);
+    chunker_core::verify_bundle(&dir, None, |_| {}).unwrap();
 }
 
 #[test]
@@ -1205,10 +1574,14 @@ fn test_precancelled_zero_byte_input() {
 
 struct ProbeCancellingReader {
     token: Arc<AtomicBool>,
+    calls: usize,
 }
 
 impl Read for ProbeCancellingReader {
-    fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.calls += 1;
+        assert_eq!(self.calls, 1, "unexpected second probe");
+        assert_eq!(buf.len(), 1);
         self.token.store(true, Ordering::Relaxed);
         Ok(0)
     }
@@ -1233,7 +1606,9 @@ fn test_zero_byte_cancellation_during_growth_probe_preserves_surplus_chunk() {
     let token = Arc::new(AtomicBool::new(false));
     let mut reader = ProbeCancellingReader {
         token: token.clone(),
+        calls: 0,
     };
+    let before = snapshot_bundle_dir(&bundle_dir);
 
     let res = split_with_reader_unstable(
         &mut reader,
@@ -1243,13 +1618,12 @@ fn test_zero_byte_cancellation_during_growth_probe_preserves_surplus_chunk() {
         1024,
         temp.path(),
         Some(&token),
-        |_| {},
+        |_| panic!("unexpected empty progress"),
     );
 
-    assert!(
-        matches!(res, Err(ChunkerError::Cancelled)),
-        "expected Cancelled on zero-byte probe cancellation, got {res:?}"
-    );
+    assert_cancelled(res.unwrap_err());
+    assert_eq!(reader.calls, 1);
+    assert_eq!(snapshot_bundle_dir(&bundle_dir), before);
 
     // Surplus chunk must survive: cancellation happened before clean_orphan_chunks
     assert!(
