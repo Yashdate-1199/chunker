@@ -12,6 +12,574 @@ use chunker_core::progress::ProgressEvent;
 use chunker_core::split::{SplitSummary, split_file, split_with_reader_unstable};
 use chunker_core::{BUFFER_SIZE, MIN_CHUNK_SIZE};
 
+mod folder_spelling {
+    use super::*;
+    use chunker_core::{merge_bundle, verify_bundle};
+    use std::collections::BTreeMap;
+    use std::ffi::OsString;
+    use std::io::{self, Write};
+    use std::path::PathBuf;
+
+    const MARKER: &str = "part-0017.chk.tmp";
+    type Tree = BTreeMap<OsString, Node>;
+    #[derive(Debug, PartialEq, Eq)]
+    enum Node {
+        File(Vec<u8>),
+        Directory(Tree),
+        Link(PathBuf),
+    }
+
+    fn snapshot(dir: &Path) -> Tree {
+        fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| {
+                let entry = entry.unwrap();
+                let path = entry.path();
+                let meta = fs::symlink_metadata(&path).unwrap();
+                #[cfg(windows)]
+                let redirect = {
+                    use std::os::windows::fs::MetadataExt;
+                    meta.file_attributes() & 0x400 != 0
+                };
+                #[cfg(not(windows))]
+                let redirect = meta.is_symlink();
+                let node = if redirect {
+                    Node::Link(fs::read_link(&path).unwrap())
+                } else if meta.is_dir() {
+                    Node::Directory(snapshot(&path))
+                } else {
+                    assert!(meta.is_file());
+                    Node::File(read_file_content(&path))
+                };
+                (entry.file_name(), node)
+            })
+            .collect()
+    }
+
+    fn source(root: &Path, sub: &str, name: &str, data: &[u8]) -> PathBuf {
+        let dir = root.join(sub);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(name);
+        fs::write(&path, data).unwrap();
+        path
+    }
+
+    fn success(input: &Path, parent: &Path, reused: usize) -> PathBuf {
+        let summary = split_file(input, parent, MIN_CHUNK_SIZE, None, |_| {}).unwrap();
+        let expected = parent.join(format!(
+            "{}.chunks",
+            input.file_name().unwrap().to_str().unwrap()
+        ));
+        assert_eq!(summary.bundle_path.as_os_str(), expected.as_os_str());
+        assert_eq!(summary.reused_chunks, reused);
+        verify_bundle(&expected, None, |_| {}).unwrap();
+        expected
+    }
+
+    fn restored(bundle: &Path) -> Vec<u8> {
+        verify_bundle(bundle, None, |_| {}).unwrap();
+        let temp = common::make_temp_dir();
+        let dest = temp.path().join("restored");
+        merge_bundle(bundle, Some(&dest), false, None, |_| {}).unwrap();
+        read_file_content(&dest)
+    }
+
+    fn conflict(err: ChunkerError, path: &Path) {
+        let expected = format!(
+            "A bundle folder already exists with a different spelling: {}. Choose another output folder to keep both backups, or match the existing spelling to resume or replace it.",
+            path.display()
+        );
+        assert!(
+            matches!(&err,ChunkerError::Io(e) if e.kind()==ErrorKind::AlreadyExists && e.to_string()==expected),
+            "{err:?}"
+        );
+        assert_eq!(err.to_string(), format!("I/O error: {expected}"));
+    }
+
+    #[test]
+    fn two_sources_preserve_original() {
+        let tmp = common::make_temp_dir();
+        let a = source(tmp.path(), "a", "Trip.bin", b"OLD");
+        let b = source(tmp.path(), "b", "trip.bin", b"NEW");
+        let out = tmp.path().join("out");
+        let original = success(&a, &out, 0);
+        let requested = out.join("trip.bin.chunks");
+        fs::write(original.join(MARKER), b"keep").unwrap();
+        let before = snapshot(&out);
+        assert_eq!(before.keys().collect::<Vec<_>>(), ["Trip.bin.chunks"]);
+        let shared = resolves(&requested);
+        let mut progress = vec![];
+        let result = split_file(&b, &out, MIN_CHUNK_SIZE, None, |event| {
+            progress.push(event.bytes_processed)
+        });
+        let after = snapshot(&out);
+        let merged = restored(&original);
+        writeln!(io::stderr().lock(),"stored={:?} requested={requested:?} shared={shared} result={result:?} progress={progress:?} original=OLD after={merged:?} marker={} verify=ok",before.keys(),resolves(&original.join(MARKER))).unwrap();
+        if shared {
+            conflict(result.unwrap_err(), &requested);
+            assert!(progress.is_empty());
+            assert_eq!(after, before);
+        } else {
+            assert_eq!(
+                result.unwrap().bundle_path.as_os_str(),
+                requested.as_os_str()
+            );
+            assert_eq!(progress, [3]);
+            assert_eq!(after.len(), 2);
+            assert_eq!(
+                after[original.file_name().unwrap()],
+                before[original.file_name().unwrap()]
+            );
+            assert_eq!(restored(&requested), b"NEW");
+            assert_eq!(success(&b, &out, 1), requested);
+            assert_eq!(snapshot(&out), after);
+        }
+        assert_eq!(merged, b"OLD");
+        assert_eq!(read_file_content(&original.join(MARKER)), b"keep");
+    }
+
+    fn native_error(err: ChunkerError, expected: &io::Error) {
+        let ChunkerError::Io(actual) = &err else {
+            panic!("unexpected error {err:?}")
+        };
+        assert_eq!(actual.kind(), expected.kind());
+        assert_eq!(actual.raw_os_error(), expected.raw_os_error());
+        assert_eq!(err.to_string(), format!("I/O error: {expected}"));
+    }
+
+    // The volume may have stored a different representation of an accented
+    // name. Derive the expected branch from the actual listing and lookup.
+    fn try_spelling(input: &Path, parent: &Path, data: &[u8]) {
+        let before = snapshot(parent);
+        let path = parent.join(format!(
+            "{}.chunks",
+            input.file_name().unwrap().to_str().unwrap()
+        ));
+        let name = path.file_name().unwrap();
+        let found = resolves(&path);
+        let exact = before.contains_key(name);
+        writeln!(
+            io::stderr().lock(),
+            "parent={parent:?} stored={:?} requested={name:?} found={found} exact={exact}",
+            before.keys()
+        )
+        .unwrap();
+        let mut progress = vec![];
+        let result = split_file(input, parent, MIN_CHUNK_SIZE, None, |e| {
+            progress.push(e.bytes_processed)
+        });
+        if found && !exact {
+            conflict(result.unwrap_err(), &path);
+            assert!(progress.is_empty());
+            assert_eq!(snapshot(parent), before);
+        } else {
+            let summary = result.unwrap();
+            assert_eq!(summary.bundle_path.as_os_str(), path.as_os_str());
+            assert_eq!(restored(&path), data);
+            let after = snapshot(parent);
+            assert_eq!(after.len(), before.len() + usize::from(!found));
+            for (key, value) in before {
+                if key != name {
+                    assert_eq!(after[&key], value);
+                }
+            }
+        }
+    }
+
+    fn seeded_folder(stored: &str, entries: &[&str], payload: &[u8]) {
+        let tmp = common::make_temp_dir();
+        let input = source(tmp.path(), "src", "trip.bin", payload);
+        let out = tmp.path().join("out");
+        let dir = out.join(stored);
+        fs::create_dir_all(&dir).unwrap();
+        for name in entries {
+            if *name == "part-9999.chk" {
+                fs::create_dir(dir.join(name)).unwrap();
+            } else {
+                fs::write(dir.join(name), b"keep").unwrap();
+            }
+        }
+        assert_eq!(snapshot(&dir).len(), entries.len());
+        try_spelling(&input, &out, payload);
+    }
+
+    #[test]
+    fn genuinely_empty_folder() {
+        seeded_folder("Trip.bin.chunks", &[], b"NEW");
+    }
+
+    #[test]
+    fn unrelated_only_and_zero_input() {
+        seeded_folder("Trip.bin.chunks", &["notes"], b"");
+    }
+
+    #[test]
+    fn suffix_and_stale_temp_only() {
+        seeded_folder("trip.bin.CHUNKS", &[MARKER], b"NEW");
+    }
+
+    #[test]
+    fn partial_without_manifest() {
+        seeded_folder("Trip.bin.chunks", &["part-0000.chk", MARKER], b"NEW");
+    }
+
+    #[test]
+    fn damaged_manifest() {
+        seeded_folder("Trip.bin.chunks", &["manifest.json", MARKER], b"NEW");
+    }
+
+    #[test]
+    fn folder_conflict_precedes_invalid_member() {
+        seeded_folder("Trip.bin.chunks", &["part-9999.chk", MARKER], b"NEW");
+    }
+
+    #[test]
+    fn accented_case() {
+        let tmp = common::make_temp_dir();
+        let input = source(tmp.path(), "src", "é.bin", b"NEW");
+        let out = tmp.path().join("out");
+        let old = out.join("É.bin.chunks");
+        fs::create_dir_all(&old).unwrap();
+        fs::write(old.join(MARKER), b"keep").unwrap();
+        try_spelling(&input, &out, b"NEW");
+    }
+
+    #[test]
+    fn composed_and_decomposed_names() {
+        for (stored, typed) in [("é.bin", "e\u{301}.bin"), ("e\u{301}.bin", "é.bin")] {
+            let tmp = common::make_temp_dir();
+            let input = source(tmp.path(), "src", typed, b"NEW");
+            let out = tmp.path().join("out");
+            let old = out.join(format!("{stored}.chunks"));
+            fs::create_dir_all(&old).unwrap();
+            fs::write(old.join(MARKER), b"keep").unwrap();
+            try_spelling(&input, &out, b"NEW");
+        }
+    }
+
+    #[test]
+    fn same_source_typed_differently() {
+        let tmp = common::make_temp_dir();
+        let input = source(tmp.path(), "src", "Trip.bin", b"OLD");
+        let alias = input.with_file_name("trip.bin");
+        let out = tmp.path().join("out");
+        let dir = success(&input, &out, 0);
+        fs::write(dir.join(MARKER), b"keep").unwrap();
+        if resolves(&alias) {
+            assert_eq!(read_file_content(&alias), b"OLD");
+            try_spelling(&alias, &out, b"OLD");
+            assert_eq!(restored(&dir), b"OLD");
+        } else {
+            writeln!(
+                io::stderr().lock(),
+                "typed-case retry unavailable: {alias:?} does not open the original source"
+            )
+            .unwrap();
+        }
+    }
+
+    #[test]
+    fn exact_retry_and_replacement() {
+        let tmp = common::make_temp_dir();
+        let a = source(tmp.path(), "a", "Trip.bin", b"OLD");
+        let b = source(tmp.path(), "b", "Trip.bin", b"NEW");
+        let out = tmp.path().join("Backups");
+        let dir = success(&a, &out, 0);
+        let alternate = tmp.path().join("backups");
+        let parent = if resolves(&alternate) {
+            &alternate
+        } else {
+            &out
+        };
+        success(&a, parent, 1);
+        assert_eq!(restored(&dir), b"OLD");
+        success(&b, parent, 0);
+        assert_eq!(restored(&dir), b"NEW");
+        fs::write(dir.join(MARKER), b"keep").unwrap();
+        let other = source(tmp.path(), "c", "trip.bin", b"other");
+        let before = snapshot(&out);
+        let separate = success(&other, &tmp.path().join("separate"), 0);
+        assert_eq!(restored(&separate), b"other");
+        assert_eq!(snapshot(&out), before);
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn supplied_link_spelling() {
+        let tmp = common::make_temp_dir();
+        let input = source(tmp.path(), "a", "Trip.bin", b"OLD");
+        let alias = tmp.path().join("b").join("trip.bin");
+        fs::create_dir(alias.parent().unwrap()).unwrap();
+        if !link(&input, &alias, false) {
+            return;
+        }
+        let out = tmp.path().join("out");
+        let dir = success(&input, &out, 0);
+        fs::write(dir.join(MARKER), b"keep").unwrap();
+        let links = snapshot(alias.parent().unwrap());
+        assert_eq!(read_file_content(&alias), b"OLD");
+        try_spelling(&alias, &out, b"OLD");
+        assert_eq!(links, snapshot(alias.parent().unwrap()));
+        assert_eq!(read_file_content(&input), b"OLD");
+        assert_eq!(restored(&dir), b"OLD");
+    }
+
+    #[test]
+    fn earlier_errors_win() {
+        let tmp = common::make_temp_dir();
+        let out = tmp.path().join("out");
+        let dir = out.join("Trip.bin.chunks");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join(MARKER), b"keep").unwrap();
+        let before = snapshot(&out);
+        let input = source(tmp.path(), "source", "trip.bin", b"NEW");
+        let missing = tmp.path().join("trip.bin");
+        let token = Arc::new(AtomicBool::new(true));
+        let mut progress = 0;
+        assert_cancelled(
+            split_file(&input, &out, MIN_CHUNK_SIZE, Some(&token), |_| {
+                progress += 1
+            })
+            .unwrap_err(),
+        );
+        native_error(
+            split_file(&missing, &out, MIN_CHUNK_SIZE, None, |_| progress += 1).unwrap_err(),
+            &fs::metadata(&missing).unwrap_err(),
+        );
+        let err = split_with_reader_unstable(
+            &mut StrictZeroIoReader,
+            "trip.bin",
+            250_000,
+            1,
+            1,
+            &out,
+            None,
+            |_| progress += 1,
+        )
+        .unwrap_err();
+        assert!(matches!(err, ChunkerError::InvalidManifest(_)));
+        assert_eq!(
+            err.to_string(),
+            "Invalid manifest: Manifest exceeds the 33554432-byte size limit"
+        );
+        assert_eq!(progress, 0);
+        assert_eq!(snapshot(&out), before);
+    }
+
+    #[test]
+    fn native_file_blocker() {
+        for stored in ["trip.bin.chunks", "Trip.bin.chunks"] {
+            let tmp = common::make_temp_dir();
+            let input = source(tmp.path(), "src", "trip.bin", b"NEW");
+            let blocker = source(tmp.path(), "out", stored, b"blocker");
+            let out = blocker.parent().unwrap();
+            let requested = out.join("trip.bin.chunks");
+            let before = snapshot(out);
+            if resolves(&requested) {
+                let control = source(tmp.path(), "scratch", "control", b"file");
+                let expected = fs::create_dir_all(&control).unwrap_err();
+                let mut progress = 0;
+                let err =
+                    split_file(&input, out, MIN_CHUNK_SIZE, None, |_| progress += 1).unwrap_err();
+                native_error(err, &expected);
+                assert_eq!(progress, 0);
+                assert_eq!(snapshot(out), before);
+            } else {
+                assert_eq!(restored(&success(&input, out, 0)), b"NEW");
+            }
+            assert_eq!(read_file_content(&blocker), b"blocker");
+        }
+    }
+
+    #[cfg(any(windows, unix))]
+    #[test]
+    fn non_text_siblings_remain_distinct() {
+        let tmp = common::make_temp_dir();
+        let input = source(tmp.path(), "a", "Trip.bin", b"OLD");
+        let out = tmp.path().join("out");
+        let dir = success(&input, &out, 0);
+        #[cfg(windows)]
+        let names = {
+            use std::os::windows::ffi::OsStringExt;
+            [
+                OsString::from_wide(&[0xd800]),
+                OsString::from_wide(&[0xd801]),
+            ]
+        };
+        #[cfg(unix)]
+        let names = {
+            use std::os::unix::ffi::OsStringExt;
+            [
+                OsString::from_vec(vec![0xfe]),
+                OsString::from_vec(vec![0xff]),
+            ]
+        };
+        assert_ne!(names[0], names[1]);
+        assert_eq!(names[0].to_string_lossy(), names[1].to_string_lossy());
+        for parent in [&out, &dir] {
+            for (name, bytes) in names.iter().zip([b"one", b"two"]) {
+                let attempt = fs::File::create_new(parent.join(name));
+                match attempt {
+                    Ok(mut file) => file.write_all(bytes).unwrap(),
+                    Err(e)
+                        if matches!(e.kind(), ErrorKind::InvalidInput | ErrorKind::Unsupported)
+                            || (cfg!(windows) && matches!(e.raw_os_error(), Some(123 | 1113)))
+                            || (cfg!(target_os = "macos") && e.raw_os_error() == Some(92)) =>
+                    {
+                        writeln!(
+                            io::stderr().lock(),
+                            "native name {name:?} unavailable in {parent:?}: {e:?}"
+                        )
+                        .unwrap();
+                        return;
+                    }
+                    Err(e) => panic!("unexpected native name error: {e:?}"),
+                }
+            }
+            let stored = snapshot(parent);
+            assert_eq!(stored[&names[0]], Node::File(b"one".to_vec()));
+            assert_eq!(stored[&names[1]], Node::File(b"two".to_vec()));
+        }
+        let before = snapshot(&out);
+        success(&input, &out, 1);
+        assert_eq!(snapshot(&out), before);
+        let b = source(tmp.path(), "b", "trip.bin", b"NEW");
+        try_spelling(&b, &out, b"NEW");
+    }
+
+    fn backtrack(relative: &str, through_last: &str) {
+        let tmp = common::make_temp_dir();
+        let a = source(tmp.path(), "a", "Trip.bin", b"OLD");
+        let b = source(tmp.path(), "b", "trip.bin", b"NEW");
+        let out = tmp.path().join("out");
+        let original = success(&a, &out, 0);
+        fs::write(original.join(MARKER), b"keep").unwrap();
+        fs::create_dir(out.join("known")).unwrap();
+        let parent = out.join(relative);
+        let requested = parent.join("trip.bin.chunks");
+        let prefix = fs::metadata(out.join(through_last));
+        let found = resolves(&requested);
+        let before = snapshot(&out);
+        writeln!(
+            io::stderr().lock(),
+            "path={relative} found={found} prefix={:?}",
+            prefix.as_ref().map(|m| m.is_dir())
+        )
+        .unwrap();
+        if let (false, Err(expected)) = (found, prefix.as_ref()) {
+            let mut progress = 0;
+            let err = split_file(&b, &parent, MIN_CHUNK_SIZE, None, |_| progress += 1).unwrap_err();
+            native_error(err, expected);
+            assert_eq!(progress, 0);
+            assert_eq!(snapshot(&out), before);
+        } else if resolves(&parent) {
+            try_spelling(&b, &parent, b"NEW");
+        } else {
+            assert!(prefix.unwrap().is_dir());
+            let dir = success(&b, &parent, 0);
+            assert_eq!(restored(&dir), b"NEW");
+        }
+        assert_eq!(
+            snapshot(&out)[original.file_name().unwrap()],
+            before[original.file_name().unwrap()]
+        );
+        assert_eq!(restored(&original), b"OLD");
+    }
+
+    #[test]
+    fn missing_then_parent() {
+        backtrack("missing/..", "missing/..");
+    }
+
+    #[test]
+    fn backtrack_inside_backup() {
+        backtrack(
+            "Trip.bin.chunks/missing/../..",
+            "Trip.bin.chunks/missing/../..",
+        );
+    }
+
+    #[test]
+    fn last_parent_must_resolve() {
+        backtrack("known/../missing/..", "known/../missing/..");
+    }
+
+    #[test]
+    fn missing_tail_after_resolved_parent() {
+        backtrack("known/../new/sub", "known/..");
+    }
+
+    #[cfg(any(windows, unix))]
+    #[test]
+    fn linked_output_and_resolved_prefix() {
+        let tmp = common::make_temp_dir();
+        let a = source(tmp.path(), "a", "Trip.bin", b"OLD");
+        let b = source(tmp.path(), "b", "trip.bin", b"NEW");
+        let out = tmp.path().join("out");
+        let original = success(&a, &out, 0);
+        let alias = tmp.path().join("alias");
+        if !link(&out, &alias, true) {
+            return;
+        }
+        let target = fs::read_link(&alias).unwrap();
+        success(&a, &alias, 1);
+        fs::write(original.join(MARKER), b"keep").unwrap();
+        try_spelling(&b, &alias, b"NEW");
+        let known = out.join("known");
+        fs::create_dir(&known).unwrap();
+        let parent = alias.join("known/../nested");
+        let bundle = success(&b, &parent, 0);
+        assert_eq!(restored(&bundle), b"NEW");
+        assert_eq!(fs::read_link(&alias).unwrap(), target);
+        assert_eq!(restored(&original), b"OLD");
+        assert_eq!(read_file_content(&original.join(MARKER)), b"keep");
+    }
+
+    #[test]
+    fn empty_output_child() {
+        const FLAG: &str = "CHUNKER_TEST_EMPTY_SPLIT_PARENT";
+        if let Some(child_dir) = std::env::var_os(FLAG) {
+            assert_eq!(
+                std::env::current_dir().unwrap().canonicalize().unwrap(),
+                Path::new(&child_dir).canonicalize().unwrap()
+            );
+            let a = source(Path::new("."), "a", "Trip.bin", b"OLD");
+            let b = source(Path::new("."), "b", "trip.bin", b"NEW");
+            let out = Path::new("");
+            let dir = success(&a, out, 0);
+            success(&a, out, 1);
+            assert_eq!(dir.as_os_str(), "Trip.bin.chunks");
+            let requested = Path::new("trip.bin.chunks");
+            let before = snapshot(Path::new("."));
+            if resolves(requested) {
+                let mut progress = 0;
+                let err = split_file(&b, out, MIN_CHUNK_SIZE, None, |_| progress += 1).unwrap_err();
+                conflict(err, requested);
+                assert_eq!(progress, 0);
+                assert_eq!(snapshot(Path::new(".")), before);
+            } else {
+                assert_eq!(restored(&success(&b, out, 0)), b"NEW");
+            }
+            assert_eq!(restored(&dir), b"OLD");
+            return;
+        }
+        let tmp = common::make_temp_dir();
+        let result = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "folder_spelling::empty_output_child"])
+            .env(FLAG, tmp.path())
+            .current_dir(tmp.path())
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{result:?}");
+        assert!(
+            String::from_utf8(result.stdout)
+                .unwrap()
+                .contains("1 passed; 0 failed")
+        );
+        assert_eq!(restored(&tmp.path().join("Trip.bin.chunks")), b"OLD");
+    }
+}
+
 #[test]
 fn test_public_sub_minimum_chunk_size_rejected() {
     let temp = common::make_temp_dir();

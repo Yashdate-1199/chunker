@@ -14,6 +14,109 @@ fn read_file_bytes(path: &Path) -> Vec<u8> {
     data
 }
 
+fn folder_spelling_case(cwd: &Path, output: Option<&Path>) {
+    let a = Path::new("a").join("Trip.bin");
+    let b = Path::new("trip.bin");
+    std::fs::create_dir(cwd.join("a")).unwrap();
+    std::fs::write(cwd.join(&a), b"OLD").unwrap();
+    std::fs::write(cwd.join(b), b"NEW").unwrap();
+    let parent = output.unwrap_or(Path::new("."));
+    let run = |input: &Path, out: Option<&Path>| {
+        let mut cmd = chunker_bin();
+        cmd.current_dir(cwd)
+            .arg("split")
+            .arg(input)
+            .args(["--chunk-size", "1"]);
+        if let Some(path) = out {
+            cmd.arg("--output").arg(path);
+        }
+        cmd.output().unwrap()
+    };
+    let success = |result: std::process::Output, dir: &Path, reused: bool| {
+        let suffix = if reused { "Reused chunks: 1\n" } else { "" };
+        assert_eq!(result.status.code(), Some(0), "{result:?}");
+        assert!(result.stderr.is_empty(), "{result:?}");
+        assert_eq!(
+            result.stdout,
+            format!("Created bundle: {}\n{suffix}", dir.display()).as_bytes()
+        );
+    };
+    let stored = parent.join("Trip.bin.chunks");
+    let requested = parent.join("trip.bin.chunks");
+    success(run(&a, Some(parent)), &stored, false);
+    success(run(&a, Some(parent)), &stored, true);
+
+    // Resolve drive-relative paths only in the child. The fixture is on its
+    // current drive and both bare drive forms select that child's cwd.
+    let actual = if parent.has_root()
+        || matches!(
+            parent.components().next(),
+            Some(std::path::Component::Prefix(_))
+        ) {
+        cwd.to_owned()
+    } else {
+        cwd.join(parent)
+    };
+    let old = actual.join("Trip.bin.chunks");
+    let marker = old.join("manifest.json.tmp");
+    std::fs::write(&marker, b"keep").unwrap();
+    let names: Vec<_> = std::fs::read_dir(&actual)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert!(names.iter().any(|n| n == "Trip.bin.chunks"));
+    assert!(!names.iter().any(|n| n == "trip.bin.chunks"));
+    let second = actual.join("trip.bin.chunks");
+    let shared = match second.symlink_metadata() {
+        Ok(meta) => {
+            assert!(meta.is_dir());
+            true
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) => panic!("unexpected lookup error {e}"),
+    };
+    let result = run(b, output);
+    if shared {
+        let diagnostic = format!(
+            "error: I/O error: A bundle folder already exists with a different spelling: {}. Choose another output folder to keep both backups, or match the existing spelling to resume or replace it.\n",
+            requested.display()
+        );
+        assert_eq!(result.status.code(), Some(1), "{result:?}");
+        assert!(result.stdout.is_empty());
+        assert_eq!(result.stderr, diagnostic.as_bytes());
+    } else {
+        success(result, &requested, false);
+        success(run(b, output), &requested, true);
+        chunker_core::verify_bundle(&second, None, |_| {}).unwrap();
+        assert_eq!(read_file_bytes(&second.join("part-0000.chk")), b"NEW");
+    }
+    chunker_core::verify_bundle(&old, None, |_| {}).unwrap();
+    assert_eq!(read_file_bytes(&old.join("part-0000.chk")), b"OLD");
+    assert_eq!(read_file_bytes(&marker), b"keep");
+}
+
+#[test]
+fn split_spelling_omitted_output() {
+    let temp = tempfile::tempdir().unwrap();
+    folder_spelling_case(temp.path(), None);
+}
+
+#[test]
+fn split_spelling_relative_output() {
+    let temp = tempfile::tempdir().unwrap();
+    folder_spelling_case(temp.path(), Some(&Path::new(".").join("backups")));
+}
+
+#[cfg(windows)]
+#[test]
+fn split_spelling_drive_relative_output() {
+    for suffix in ["", "."] {
+        let temp = tempfile::tempdir().unwrap();
+        let drive = windows_drive_letter_for_fixture(temp.path());
+        folder_spelling_case(temp.path(), Some(Path::new(&format!("{drive}:{suffix}"))));
+    }
+}
+
 #[test]
 fn test_cli_split_omitted_and_explicit_output() {
     let temp = tempfile::tempdir().unwrap();

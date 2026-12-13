@@ -1,7 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::{OsStr, OsString};
 use std::fs::{self, File, Metadata};
 use std::io::{self, ErrorKind, Read, Seek, Write};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
@@ -17,7 +18,7 @@ use crate::manifest::{
     save_manifest_atomic_with_limit,
 };
 use crate::progress::{OperationKind, ProgressEvent};
-use crate::security::{extract_filename, make_tmp_path, validate_plain_filename};
+use crate::security::{extract_filename, make_tmp_path, safe_parent, validate_plain_filename};
 use crate::stream::{is_cancelled, read_retrying_unstable};
 use crate::{BUFFER_SIZE, MIN_CHUNK_SIZE};
 
@@ -152,6 +153,33 @@ where
 
 // Keep the filesystem operations that need deterministic failure tests private.
 trait SplitIo {
+    fn folder_lookup(&mut self, dir: &Path) -> io::Result<Option<Metadata>> {
+        lookup(dir)
+    }
+
+    fn parent_names(
+        &mut self,
+        parent: &Path,
+    ) -> io::Result<impl Iterator<Item = io::Result<OsString>>> {
+        Ok(fs::read_dir(parent)?.map(|entry| entry.map(|e| e.file_name())))
+    }
+
+    fn prefix_is_dir(&mut self, path: &Path) -> io::Result<bool> {
+        Ok(fs::metadata(path)?.is_dir())
+    }
+
+    fn create_tree(&mut self, path: &Path) -> io::Result<()> {
+        fs::create_dir_all(path)
+    }
+
+    fn create_folder(&mut self, path: &Path) -> io::Result<()> {
+        fs::create_dir(path)
+    }
+
+    fn bundle_entries(&mut self, dir: &Path) -> io::Result<fs::ReadDir> {
+        fs::read_dir(dir)
+    }
+
     fn create_stage(&mut self, path: &Path) -> io::Result<()> {
         fs::create_dir(path)
     }
@@ -240,7 +268,40 @@ fn require_member(path: &Path, meta: &Metadata) -> io::Result<()> {
     Ok(())
 }
 
-fn ensure_bundle(dir: &Path) -> io::Result<()> {
+// Joining a name to a Windows server alone can form a share root. It has
+// no filename or parent, so it must not use the current-directory fallback.
+fn bundle_folder_parts(dir: &Path) -> io::Result<(&Path, &OsStr)> {
+    let name = dir.file_name().ok_or_else(|| {
+        io::Error::new(
+            ErrorKind::InvalidInput,
+            format!(
+                "Unsupported Split bundle path (no final folder name): {}",
+                dir.display()
+            ),
+        )
+    })?;
+    Ok((safe_parent(dir), name))
+}
+
+// Lookup established that this directory exists. Only the parent's actual
+// names can distinguish an exact match from an alias on this filesystem.
+fn require_folder_spelling(dir: &Path, ops: &mut impl SplitIo) -> io::Result<()> {
+    let (parent, generated) = bundle_folder_parts(dir)?;
+    for name in ops.parent_names(parent)? {
+        if name? == generated {
+            return Ok(());
+        }
+    }
+    Err(io::Error::new(
+        ErrorKind::AlreadyExists,
+        format!(
+            "A bundle folder already exists with a different spelling: {}. Choose another output folder to keep both backups, or match the existing spelling to resume or replace it.",
+            dir.display()
+        ),
+    ))
+}
+
+fn ensure_bundle(dir: &Path, ops: &mut impl SplitIo) -> io::Result<()> {
     let refuse = || {
         io::Error::new(
             ErrorKind::InvalidData,
@@ -250,10 +311,38 @@ fn ensure_bundle(dir: &Path) -> io::Result<()> {
             ),
         )
     };
-    if lookup(dir)?.as_ref().is_some_and(linked) {
-        return Err(refuse());
+    let mut entry = ops.folder_lookup(dir)?;
+    if entry.is_none() {
+        let (parent, _) = bundle_folder_parts(dir)?;
+        // Recursive creation must not make a child inside an old backup
+        // on the way through `missing/..`. Resolve that prefix as supplied.
+        if let Some(prefix) = parent
+            .ancestors()
+            .find(|p| p.components().next_back() == Some(Component::ParentDir))
+        {
+            if !ops.prefix_is_dir(prefix)? {
+                return Err(ErrorKind::NotADirectory.into());
+            }
+        }
+        ops.create_tree(parent)?;
+        entry = ops.folder_lookup(dir)?;
     }
-    fs::create_dir_all(dir)?;
+
+    if let Some(meta) = entry {
+        if linked(&meta) {
+            return Err(refuse());
+        }
+        if !meta.is_dir() {
+            // Preserve the native creation error for a blocking file.
+            ops.create_tree(dir)?;
+            return Err(ErrorKind::NotADirectory.into());
+        }
+        require_folder_spelling(dir, ops)?;
+    } else {
+        // Only exclusive creation proves this run owns the new directory.
+        ops.create_folder(dir)?;
+    }
+
     let meta = fs::symlink_metadata(dir)?;
     if linked(&meta) {
         return Err(refuse());
@@ -271,12 +360,16 @@ struct Members {
 
 // Listing supplies exact spellings; lookup supplies the directory's own alias
 // rules. Two separately listed spellings are distinct even for hard links.
-fn inspect_bundle(dir: &Path, total: usize) -> Result<Members, ChunkerError> {
-    ensure_bundle(dir)?;
+fn inspect_bundle(
+    dir: &Path,
+    total: usize,
+    ops: &mut impl SplitIo,
+) -> Result<Members, ChunkerError> {
+    ensure_bundle(dir, ops)?;
     let mut exact = BTreeSet::new();
     let mut indices = BTreeSet::new();
     let mut temps = Vec::new();
-    for entry in fs::read_dir(dir)? {
+    for entry in ops.bundle_entries(dir)? {
         let entry = entry?;
         let Ok(name) = entry.file_name().into_string() else {
             continue;
@@ -468,7 +561,7 @@ where
     let bundle_dir = output_dir.join(format!("{}.chunks", original_filename));
     let total_chunks = usize::try_from(expected_size.div_ceil(chunk_size))
         .map_err(|_| ChunkerError::InvalidArgument("Total chunks exceeds usize capacity".into()))?;
-    let members = inspect_bundle(&bundle_dir, total_chunks)?;
+    let members = inspect_bundle(&bundle_dir, total_chunks, ops)?;
     let replacing = members.manifest || !members.chunks.is_empty();
 
     if expected_size == 0 && !replacing {
@@ -1930,6 +2023,634 @@ mod tests {
                 assert_eq!(files(&run.dir).len(), 1);
                 verify_bundle(&run.dir, None, |_| {}).unwrap();
             }
+        }
+    }
+
+    mod folders {
+        use super::*;
+        use std::collections::VecDeque;
+
+        const NAME: &str = "trip.bin.chunks";
+        const OTHER: &str = "Trip.bin.chunks";
+
+        // Script otherwise unreachable lookup results without changing a live path.
+        #[derive(Default)]
+        struct Folders {
+            lookups: VecDeque<io::Result<Option<Metadata>>>,
+            prefix: Option<io::Result<bool>>,
+            open_error: Option<io::Error>,
+            names: VecDeque<io::Result<OsString>>,
+            pulls: usize,
+            limit: usize,
+            calls: Vec<(&'static str, PathBuf)>,
+            tree_error: Option<io::Error>,
+        }
+        impl Folders {
+            fn existing(dir: &Path, names: &[&str], limit: usize) -> Self {
+                Self {
+                    lookups: [Ok(Some(dir.symlink_metadata().unwrap()))].into(),
+                    names: names.iter().map(|s| Ok(OsString::from(s))).collect(),
+                    limit,
+                    ..Self::default()
+                }
+            }
+            fn record(&mut self, what: &'static str, path: &Path) {
+                assert!(self.calls.len() < 8, "folder operation limit exceeded");
+                self.calls.push((what, path.to_owned()));
+            }
+            fn check(&self, expected: &[(&str, &Path)], pulls: usize) {
+                let actual: Vec<_> = self
+                    .calls
+                    .iter()
+                    .map(|(op, path)| (*op, path.as_os_str()))
+                    .collect();
+                let expected: Vec<_> = expected
+                    .iter()
+                    .map(|(op, path)| (*op, path.as_os_str()))
+                    .collect();
+                assert_eq!(actual, expected);
+                assert_eq!(self.pulls, pulls);
+                assert!(self.lookups.is_empty(), "missing lookup");
+            }
+        }
+        impl SplitIo for Folders {
+            fn folder_lookup(&mut self, dir: &Path) -> io::Result<Option<Metadata>> {
+                self.record("lookup", dir);
+                self.lookups
+                    .pop_front()
+                    .expect("extra generated entry lookup")
+            }
+            fn parent_names(
+                &mut self,
+                parent: &Path,
+            ) -> io::Result<impl Iterator<Item = io::Result<OsString>>> {
+                self.record("list", parent);
+                if let Some(e) = self.open_error.take() {
+                    return Err(e);
+                }
+                Ok(std::iter::from_fn(move || {
+                    self.pulls += 1;
+                    assert!(
+                        self.pulls <= self.limit,
+                        "read past first match or listing error"
+                    );
+                    self.names.pop_front()
+                }))
+            }
+            fn prefix_is_dir(&mut self, path: &Path) -> io::Result<bool> {
+                self.record("prefix", path);
+                self.prefix.take().expect("unexpected prefix check")
+            }
+            fn create_tree(&mut self, path: &Path) -> io::Result<()> {
+                self.record("tree", path);
+                if let Some(e) = self.tree_error.take() {
+                    return Err(e);
+                }
+                Disk.create_tree(path)
+            }
+            fn create_folder(&mut self, path: &Path) -> io::Result<()> {
+                self.record("exclusive", path);
+                Disk.create_folder(path)
+            }
+            fn bundle_entries(&mut self, path: &Path) -> io::Result<fs::ReadDir> {
+                self.record("members", path);
+                fs::read_dir(path)
+            }
+            fn open(&mut self, _: &Path) -> io::Result<File> {
+                panic!("candidate opened before folder acceptance")
+            }
+            fn space(&mut self, _: &Path, _: u64, _: u64, _: u64) -> Result<(), ChunkerError> {
+                panic!("unexpected space check")
+            }
+            fn create_stage(&mut self, _: &Path) -> io::Result<()> {
+                panic!("unexpected staging")
+            }
+            fn remove(&mut self, _: &Path) -> io::Result<()> {
+                panic!("unexpected removal")
+            }
+            fn rename(&mut self, _: &Path, _: &Path) -> io::Result<()> {
+                panic!("unexpected installation")
+            }
+        }
+
+        fn conflict_error(err: io::Error, dir: &Path) {
+            assert_io(
+                err.into(),
+                ErrorKind::AlreadyExists,
+                &format!(
+                    "A bundle folder already exists with a different spelling: {}. Choose another output folder to keep both backups, or match the existing spelling to resume or replace it.",
+                    dir.display()
+                ),
+            );
+        }
+        fn native(err: io::Error, expected: io::Error) {
+            assert_eq!(err.raw_os_error(), expected.raw_os_error());
+            assert_io(err.into(), expected.kind(), &expected.to_string());
+        }
+
+        #[cfg(windows)]
+        mod unc {
+            use super::*;
+
+            const SERVER: &str = r"\\server";
+            const VERBATIM: &str = r"\\?\UNC\server";
+
+            // Only parse network paths. Script lookup and stop even a mistaken
+            // attempt to create the parent before it can reach the filesystem.
+            fn scripted(entry: io::Result<Option<Metadata>>) -> Folders {
+                Folders {
+                    lookups: [entry].into(),
+                    tree_error: Some(io::Error::other("unexpected directory creation")),
+                    ..Default::default()
+                }
+            }
+
+            fn unsupported(server: &str, existing: bool) {
+                let local = tempfile::tempdir().unwrap();
+                let mut ops = scripted(Ok(
+                    existing.then(|| local.path().symlink_metadata().unwrap())
+                ));
+                let output = Path::new(server);
+                let dir = output.join(NAME);
+                assert_eq!(dir.file_name(), None);
+                assert_eq!(dir.parent(), None);
+                let mut progress = 0;
+                let err = split_with_reader_and_limit(
+                    &mut ZeroIoPanicReader,
+                    "trip.bin",
+                    3,
+                    3,
+                    1,
+                    output,
+                    None,
+                    |_| progress += 1,
+                    MAX_MANIFEST_BYTES,
+                    |_, _| panic!("unexpected cleanup"),
+                    &mut ops,
+                )
+                .unwrap_err();
+                ops.check(&[("lookup", &dir)], 0);
+                assert_eq!(progress, 0);
+                assert_io(
+                    err,
+                    ErrorKind::InvalidInput,
+                    &format!(
+                        r"Unsupported Split bundle path (no final folder name): {server}\trip.bin.chunks"
+                    ),
+                );
+            }
+
+            #[test]
+            fn existing_share_root() {
+                unsupported(SERVER, true);
+            }
+
+            #[test]
+            fn missing_share_root() {
+                unsupported(SERVER, false);
+            }
+
+            #[test]
+            fn existing_verbatim_share_root() {
+                unsupported(VERBATIM, true);
+            }
+
+            #[test]
+            fn missing_verbatim_share_root() {
+                unsupported(VERBATIM, false);
+            }
+
+            #[test]
+            fn lookup_and_blocker_errors_win() {
+                let tmp = tempfile::tempdir().unwrap();
+                let file = tmp.path().join("blocker");
+                fs::write(&file, b"blocker").unwrap();
+                for server in [SERVER, VERBATIM] {
+                    let dir = Path::new(server).join(NAME);
+                    let mut ops = scripted(Err(io::Error::from_raw_os_error(5)));
+                    native(
+                        ensure_bundle(&dir, &mut ops).unwrap_err(),
+                        io::Error::from_raw_os_error(5),
+                    );
+                    ops.check(&[("lookup", &dir)], 0);
+
+                    let mut ops = scripted(Ok(Some(file.symlink_metadata().unwrap())));
+                    ops.tree_error = Some(fs::create_dir_all(&file).unwrap_err());
+                    native(
+                        ensure_bundle(&dir, &mut ops).unwrap_err(),
+                        fs::create_dir_all(&file).unwrap_err(),
+                    );
+                    ops.check(&[("lookup", &dir), ("tree", &dir)], 0);
+                }
+            }
+
+            #[test]
+            fn valid_share_parents() {
+                for server in [SERVER, VERBATIM] {
+                    let share = format!(r"{server}\share");
+                    let parent = format!(r"{share}\");
+                    for output in [&share, &parent] {
+                        let dir = Path::new(output).join(NAME);
+                        assert_eq!(dir.file_name().unwrap(), NAME);
+                        let mut ops = Folders {
+                            names: [Ok(OTHER.into()), Ok(NAME.into())].into(),
+                            limit: 2,
+                            ..Default::default()
+                        };
+                        require_folder_spelling(&dir, &mut ops).unwrap();
+                        ops.check(&[("list", Path::new(&parent))], 2);
+
+                        // Stop at the simulated parent operation, before disk access.
+                        let mut ops = scripted(Ok(None));
+                        ops.tree_error =
+                            Some(io::Error::new(ErrorKind::PermissionDenied, "parent denied"));
+                        let err = ensure_bundle(&dir, &mut ops).unwrap_err();
+                        assert_io(err.into(), ErrorKind::PermissionDenied, "parent denied");
+                        ops.check(&[("lookup", &dir), ("tree", Path::new(&parent))], 0);
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn exact_hit_stops_listing() {
+            let tmp = tempfile::tempdir().unwrap();
+            let dir = tmp.path().join(NAME);
+            fs::create_dir(&dir).unwrap();
+            for (names, pulls) in [
+                (vec![NAME], 1),
+                (vec![NAME, OTHER], 1),
+                (vec![OTHER, NAME], 2),
+            ] {
+                let mut ops = Folders::existing(&dir, &names, pulls);
+                ops.names.push_back(Err(io::Error::other("past exact hit")));
+                ensure_bundle(&dir, &mut ops).unwrap();
+                ops.check(&[("lookup", &dir), ("list", tmp.path())], pulls);
+            }
+        }
+
+        #[test]
+        fn exhaustion_is_a_conflict() {
+            let tmp = tempfile::tempdir().unwrap();
+            let dir = tmp.path().join(NAME);
+            fs::create_dir(&dir).unwrap();
+            for names in [
+                vec![OTHER],
+                vec![],
+                vec!["trip.bin.CHUNKS", "trip.bin", "unrelated"],
+            ] {
+                let mut ops = Folders::existing(&dir, &names, names.len() + 1);
+                conflict_error(ensure_bundle(&dir, &mut ops).unwrap_err(), &dir);
+                ops.check(&[("lookup", &dir), ("list", tmp.path())], names.len() + 1);
+            }
+        }
+
+        #[cfg(any(unix, windows))]
+        #[test]
+        fn native_names_are_not_lossy() {
+            let tmp = tempfile::tempdir().unwrap();
+            let dir = tmp.path().join("\u{fffd}.chunks");
+            fs::create_dir(&dir).unwrap();
+            let mut ops = Folders::existing(&dir, &[], 3);
+            for n in [0u8, 1] {
+                #[cfg(windows)]
+                let mut name = {
+                    use std::os::windows::ffi::OsStringExt;
+                    OsString::from_wide(&[0xd800 + u16::from(n)])
+                };
+                #[cfg(unix)]
+                let mut name = {
+                    use std::os::unix::ffi::OsStringExt;
+                    OsString::from_vec(vec![0xfe + n])
+                };
+                name.push(".chunks");
+                assert_eq!(name.to_string_lossy(), "\u{fffd}.chunks");
+                ops.names.push_back(Ok(name));
+            }
+            conflict_error(ensure_bundle(&dir, &mut ops).unwrap_err(), &dir);
+            ops.check(&[("lookup", &dir), ("list", tmp.path())], 3);
+        }
+
+        #[test]
+        fn listing_failures_win_before_match() {
+            let tmp = tempfile::tempdir().unwrap();
+            let dir = tmp.path().join(NAME);
+            fs::create_dir(&dir).unwrap();
+            let mut ops = Folders::existing(&dir, &[NAME], 0);
+            ops.open_error = Some(io::Error::new(ErrorKind::PermissionDenied, "parent denied"));
+            let err = ensure_bundle(&dir, &mut ops).unwrap_err();
+            assert_io(err.into(), ErrorKind::PermissionDenied, "parent denied");
+            ops.check(&[("lookup", &dir), ("list", tmp.path())], 0);
+            let mut ops = Folders::existing(&dir, &[OTHER, NAME], 2);
+            let missing = tmp.path().join("missing");
+            ops.names
+                .insert(1, Err(fs::metadata(&missing).unwrap_err()));
+            native(
+                ensure_bundle(&dir, &mut ops).unwrap_err(),
+                fs::metadata(&missing).unwrap_err(),
+            );
+            ops.check(&[("lookup", &dir), ("list", tmp.path())], 2);
+        }
+
+        #[test]
+        fn conflict_stops_before_members_and_data() {
+            let tmp = tempfile::tempdir().unwrap();
+            let dir = tmp.path().join(NAME);
+            fs::create_dir(&dir).unwrap();
+            fs::write(dir.join("part-0000.chk"), b"OLD").unwrap();
+            fs::write(dir.join("manifest.json.tmp"), b"marker").unwrap();
+            let before = files(&dir);
+            let mut ops = Folders::existing(&dir, &[OTHER], 2);
+            let mut progress = 0;
+            let err = split_with_reader_and_limit(
+                &mut ZeroIoPanicReader,
+                "trip.bin",
+                3,
+                3,
+                1,
+                tmp.path(),
+                None,
+                |_| progress += 1,
+                MAX_MANIFEST_BYTES,
+                clean_fresh_orphans,
+                &mut ops,
+            )
+            .unwrap_err();
+            let ChunkerError::Io(inner) = err else {
+                panic!("unexpected error {err:?}")
+            };
+            conflict_error(inner, &dir);
+            assert_eq!(progress, 0);
+            assert_eq!(files(&dir), before);
+            ops.check(&[("lookup", &dir), ("list", tmp.path())], 2);
+        }
+
+        #[test]
+        fn prefix_failure_prevents_any_creation() {
+            let tmp = tempfile::tempdir().unwrap();
+            let old = tmp.path().join(OTHER);
+            fs::create_dir(&old).unwrap();
+            fs::write(old.join("manifest.json.tmp"), b"marker").unwrap();
+            let before = files(&old);
+            for prefix in [
+                old.join("missing/../.."),
+                tmp.path().join("known/../missing/.."),
+            ] {
+                let dir = prefix.join("tail").join(NAME);
+                for kind in [
+                    ErrorKind::NotFound,
+                    ErrorKind::PermissionDenied,
+                    ErrorKind::NotADirectory,
+                ] {
+                    let mut ops = Folders {
+                        lookups: [Ok(None)].into(),
+                        prefix: Some(if kind == ErrorKind::NotADirectory {
+                            Ok(false)
+                        } else {
+                            Err(io::Error::new(kind, "prefix unavailable"))
+                        }),
+                        ..Default::default()
+                    };
+                    let err = ensure_bundle(&dir, &mut ops).unwrap_err();
+                    if kind == ErrorKind::NotADirectory {
+                        native(err, kind.into());
+                    } else {
+                        assert_io(err.into(), kind, "prefix unavailable");
+                    }
+                    ops.check(&[("lookup", &dir), ("prefix", &prefix)], 0);
+                    assert_eq!(files(&old), before);
+                    assert!(!old.join("missing").try_exists().unwrap());
+                }
+            }
+        }
+
+        #[test]
+        fn exclusive_creation_skips_listing() {
+            let tmp = tempfile::tempdir().unwrap();
+            fs::create_dir(tmp.path().join("known")).unwrap();
+            for nested in [false, true] {
+                let prefix = tmp.path().join("known/..");
+                let parent = if nested {
+                    prefix.join("new/sub")
+                } else {
+                    tmp.path().join("plain")
+                };
+                let dir = parent.join(NAME);
+                let mut ops = Folders {
+                    lookups: [Ok(None), Ok(None)].into(),
+                    prefix: nested.then_some(Ok(true)),
+                    open_error: Some(io::Error::other("must not list")),
+                    ..Default::default()
+                };
+                ensure_bundle(&dir, &mut ops).unwrap();
+                let mut calls = vec![("lookup", dir.as_path())];
+                if nested {
+                    calls.push(("prefix", &prefix));
+                }
+                calls.extend([
+                    ("tree", parent.as_path()),
+                    ("lookup", &dir),
+                    ("exclusive", &dir),
+                ]);
+                ops.check(&calls, 0);
+                assert!(dir.symlink_metadata().unwrap().is_dir());
+            }
+        }
+
+        #[test]
+        fn exclusive_collision_is_not_adopted() {
+            let tmp = tempfile::tempdir().unwrap();
+            let dir = tmp.path().join(NAME);
+            fs::create_dir(&dir).unwrap();
+            let expected = fs::create_dir(&dir).unwrap_err();
+            let mut ops = Folders {
+                lookups: [Ok(None), Ok(None)].into(),
+                ..Default::default()
+            };
+            native(ensure_bundle(&dir, &mut ops).unwrap_err(), expected);
+            ops.check(
+                &[
+                    ("lookup", &dir),
+                    ("tree", tmp.path()),
+                    ("lookup", &dir),
+                    ("exclusive", &dir),
+                ],
+                0,
+            );
+        }
+
+        #[test]
+        fn lookup_and_parent_creation_errors() {
+            let tmp = tempfile::tempdir().unwrap();
+            let dir = tmp.path().join(NAME);
+            for step in 0..3 {
+                let mut ops = Folders::default();
+                let denied = io::Error::new(ErrorKind::PermissionDenied, "lookup denied");
+                let mut calls = vec![("lookup", dir.as_path())];
+                if step == 0 {
+                    ops.lookups.push_back(Err(denied));
+                } else {
+                    ops.lookups.push_back(Ok(None));
+                    calls.push(("tree", tmp.path()));
+                    if step == 1 {
+                        ops.tree_error = Some(denied);
+                    } else {
+                        ops.lookups.push_back(Err(denied));
+                        calls.push(("lookup", &dir));
+                    }
+                }
+                let err = ensure_bundle(&dir, &mut ops).unwrap_err();
+                assert_io(err.into(), ErrorKind::PermissionDenied, "lookup denied");
+                ops.check(&calls, 0);
+                assert!(!dir.try_exists().unwrap());
+            }
+        }
+
+        #[test]
+        fn newly_visible_directory_requires_listing() {
+            let tmp = tempfile::tempdir().unwrap();
+            let dir = tmp.path().join(NAME);
+            fs::create_dir(&dir).unwrap();
+            for (name, pulls) in [(OTHER, 2), (NAME, 1)] {
+                let mut ops = Folders::existing(&dir, &[name], pulls);
+                ops.lookups.push_front(Ok(None));
+                let result = ensure_bundle(&dir, &mut ops);
+                if name == NAME {
+                    result.unwrap();
+                } else {
+                    conflict_error(result.unwrap_err(), &dir);
+                }
+                ops.check(
+                    &[
+                        ("lookup", &dir),
+                        ("tree", tmp.path()),
+                        ("lookup", &dir),
+                        ("list", tmp.path()),
+                    ],
+                    pulls,
+                );
+            }
+        }
+
+        #[test]
+        fn blocker_on_either_lookup_uses_native_error() {
+            let tmp = tempfile::tempdir().unwrap();
+            let dir = tmp.path().join(NAME);
+            fs::write(&dir, b"blocker").unwrap();
+            let control = tmp.path().join("control");
+            fs::write(&control, b"x").unwrap();
+            for second in [false, true] {
+                let mut ops = Folders::existing(&dir, &[], 0);
+                let mut calls = vec![("lookup", dir.as_path())];
+                if second {
+                    ops.lookups.push_front(Ok(None));
+                    calls.extend([("tree", tmp.path()), ("lookup", &dir)]);
+                }
+                calls.push(("tree", &dir));
+                native(
+                    ensure_bundle(&dir, &mut ops).unwrap_err(),
+                    fs::create_dir_all(&control).unwrap_err(),
+                );
+                ops.check(&calls, 0);
+                assert_eq!(bytes(&dir), b"blocker");
+            }
+        }
+
+        #[test]
+        fn final_directory_check_precedes_member_listing() {
+            let tmp = tempfile::tempdir().unwrap();
+            let path = tmp.path().join(NAME);
+            fs::write(&path, b"blocker").unwrap();
+            // Simulate an earlier directory result; the actual final lookup sees a file.
+            let mut ops = Folders::existing(tmp.path(), &[NAME], 1);
+            let err = ensure_bundle(&path, &mut ops).unwrap_err();
+            native(err, ErrorKind::NotADirectory.into());
+            ops.check(&[("lookup", &path), ("list", tmp.path())], 1);
+            assert_eq!(bytes(&path), b"blocker");
+        }
+
+        #[test]
+        fn unexpected_blocker_creation_success_still_stops() {
+            let tmp = tempfile::tempdir().unwrap();
+            let dir = tmp.path().join(NAME);
+            fs::create_dir(&dir).unwrap();
+            let blocker = tmp.path().join("control");
+            fs::write(&blocker, b"x").unwrap();
+            let mut ops = Folders::existing(&blocker, &[], 0);
+            native(
+                ensure_bundle(&dir, &mut ops).unwrap_err(),
+                ErrorKind::NotADirectory.into(),
+            );
+            ops.check(&[("lookup", &dir), ("tree", &dir)], 0);
+        }
+
+        #[cfg(any(unix, windows))]
+        #[test]
+        fn link_on_either_lookup_precedes_listing() {
+            let tmp = tempfile::tempdir().unwrap();
+            let target = tmp.path().join("outside");
+            fs::create_dir(&target).unwrap();
+            let dir = tmp.path().join(NAME);
+            #[cfg(windows)]
+            let result = std::os::windows::fs::symlink_dir(&target, &dir);
+            #[cfg(unix)]
+            let result = std::os::unix::fs::symlink(&target, &dir);
+            if let Err(e) = result {
+                if e.kind() == ErrorKind::Unsupported
+                    || (cfg!(windows) && e.raw_os_error() == Some(1314))
+                {
+                    writeln!(io::stderr().lock(), "skipped link control {dir:?}: {e:?}").unwrap();
+                    return;
+                }
+                panic!("link fixture: {e}");
+            }
+            for second in [false, true] {
+                let mut ops = Folders::existing(&dir, &[], 0);
+                let mut calls = vec![("lookup", dir.as_path())];
+                if second {
+                    ops.lookups.push_front(Ok(None));
+                    calls.extend([("tree", tmp.path()), ("lookup", &dir)]);
+                }
+                let err = ensure_bundle(&dir, &mut ops).unwrap_err();
+                assert_io(
+                    err.into(),
+                    ErrorKind::InvalidData,
+                    &format!(
+                        "Split bundle directory must not be a link: {}",
+                        dir.display()
+                    ),
+                );
+                ops.check(&calls, 0);
+                assert!(dir.symlink_metadata().unwrap().is_symlink());
+                assert!(files(&target).is_empty());
+            }
+            #[cfg(windows)]
+            for server in [r"\\server", r"\\?\UNC\server"] {
+                let root = Path::new(server).join(NAME);
+                let mut ops = Folders::existing(&dir, &[], 0);
+                ops.tree_error = Some(io::Error::other("unexpected directory creation"));
+                let err = ensure_bundle(&root, &mut ops).unwrap_err();
+                assert_io(
+                    err.into(),
+                    ErrorKind::InvalidData,
+                    &format!(
+                        "Split bundle directory must not be a link: {}",
+                        root.display()
+                    ),
+                );
+                ops.check(&[("lookup", &root)], 0);
+            }
+            let mut ops = Folders::existing(&target, &[NAME], 1);
+            let err = ensure_bundle(&dir, &mut ops).unwrap_err();
+            assert_io(
+                err.into(),
+                ErrorKind::InvalidData,
+                &format!(
+                    "Split bundle directory must not be a link: {}",
+                    dir.display()
+                ),
+            );
+            ops.check(&[("lookup", &dir), ("list", tmp.path())], 1);
         }
     }
 
