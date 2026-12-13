@@ -1,6 +1,9 @@
 mod common;
 
+use std::collections::BTreeMap;
+use std::fs;
 use std::io::{Cursor, ErrorKind, Seek};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -8,7 +11,8 @@ use chunker_core::error::ChunkerError;
 use chunker_core::manifest::{load_manifest, validate_manifest};
 use chunker_core::progress::ProgressEvent;
 use chunker_core::split::split_with_reader_unstable;
-use common::CancellingOnNthReadReader;
+use chunker_core::{merge_bundle, verify_bundle};
+use common::{BoundedReader, CancellingOnNthReadReader, FailingReader};
 
 /// Helper: performs an initial split of `data` with `chunk_size` into `temp_dir/filename.chunks/`.
 fn initial_split(
@@ -31,6 +35,90 @@ fn initial_split(
     )
     .expect("initial split must succeed");
     summary.bundle_path
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Entry {
+    File(Vec<u8>),
+    Directory(BTreeMap<PathBuf, Entry>),
+    Link(PathBuf),
+}
+
+fn snapshot(dir: &Path) -> BTreeMap<PathBuf, Entry> {
+    fs::read_dir(dir)
+        .unwrap()
+        .map(|item| {
+            let item = item.unwrap();
+            let path = item.path();
+            let kind = item.file_type().unwrap();
+            let entry = if kind.is_file() {
+                Entry::File(read_file_content(&path))
+            } else if kind.is_dir() {
+                Entry::Directory(snapshot(&path))
+            } else {
+                assert!(kind.is_symlink());
+                Entry::Link(fs::read_link(path).unwrap())
+            };
+            (item.file_name().into(), entry)
+        })
+        .collect()
+}
+
+fn assert_io(err: ChunkerError, kind: ErrorKind, text: &str) {
+    assert!(
+        matches!(&err, ChunkerError::Io(e) if e.kind() == kind),
+        "{err:?}"
+    );
+    assert_eq!(err.to_string(), format!("I/O error: {text}"));
+}
+
+fn cancelled(err: ChunkerError) {
+    assert!(matches!(err, ChunkerError::Cancelled), "{err:?}");
+    assert_eq!(err.to_string(), "Operation cancelled by user");
+}
+
+fn failed_read(data: &[u8], fail: usize, expected: &[u64]) {
+    let temp = common::make_temp_dir();
+    let bundle = initial_split("replace.bin", b"abcdefgh", 4, 4, temp.path());
+    verify_bundle(&bundle, None, |_| {}).unwrap();
+    let before = snapshot(&bundle);
+    let mut reader = BoundedReader::new(
+        FailingReader::new(data.to_vec(), fail, std::io::Error::other("read failure")),
+        fail,
+    );
+    let mut progress = Vec::new();
+    let err = split_with_reader_unstable(
+        &mut reader,
+        "replace.bin",
+        data.len() as u64,
+        4,
+        4,
+        temp.path(),
+        None,
+        |e| progress.push(e.bytes_processed),
+    )
+    .unwrap_err();
+    assert_io(err, ErrorKind::Other, "read failure");
+    assert_eq!(reader.calls(), fail);
+    assert_eq!(progress, expected);
+    let verified = verify_bundle(&bundle, None, |_| {});
+    assert_eq!(
+        snapshot(&bundle),
+        before,
+        "verification after failure: {verified:?}"
+    );
+    verified.unwrap();
+}
+
+#[test]
+fn replacement_first_read_failure() {
+    failed_read(b"xy", 1, &[]);
+}
+
+#[test]
+fn replacement_failure_after_one_completed_chunk() {
+    // Mismatch, rewind, complete one replacement, fail on the next read.
+    failed_read(b"12345678", 3, &[4]);
 }
 
 // ── 1. Same-size corrupted middle chunk (also mutation matrix a) ─────────────
@@ -394,10 +482,10 @@ fn test_resume_cancellation_inside_verification_read_loop() {
     assert!(!bundle_dir.join("manifest.json").exists());
 }
 
-// ── 9. Stale manifest removal verified when re-split is cancelled ────────────
+// A damaged manifest is still protected until installation.
 
 #[test]
-fn test_resume_stale_manifest_deleted_on_cancelled_resplit() {
+fn test_resume_stale_manifest_preserved_on_cancelled_resplit() {
     let temp = common::make_temp_dir();
     let chunk_size = 50u64;
     let buffer_size = 50usize;
@@ -415,11 +503,13 @@ fn test_resume_stale_manifest_deleted_on_cancelled_resplit() {
     // Overwrite manifest with stale data
     let manifest_path = bundle_dir.join("manifest.json");
     std::fs::write(&manifest_path, b"stale data").unwrap();
+    let before = snapshot(&bundle_dir);
+    let mut progress = Vec::new();
 
     let token = Arc::new(AtomicBool::new(false));
     let token_clone = token.clone();
 
-    let mut reader = Cursor::new(data.clone());
+    let mut reader = BoundedReader::new(Cursor::new(data), 1);
     let res = split_with_reader_unstable(
         &mut reader,
         "stale_manifest.bin",
@@ -428,18 +518,18 @@ fn test_resume_stale_manifest_deleted_on_cancelled_resplit() {
         buffer_size,
         temp.path(),
         Some(&token),
-        move |ev| {
+        |ev| {
+            progress.push(ev.bytes_processed);
             if ev.current_chunk == 0 {
                 token_clone.store(true, Ordering::Relaxed);
             }
         },
     );
 
-    assert!(matches!(res, Err(ChunkerError::Cancelled)));
-    assert!(
-        !manifest_path.exists(),
-        "stale manifest must be deleted and not replaced"
-    );
+    cancelled(res.unwrap_err());
+    assert_eq!(reader.calls(), 1);
+    assert_eq!(progress, [50]);
+    assert_eq!(snapshot(&bundle_dir), before);
 }
 
 // ── 10. Source shrank after first split (Addition B) ─────────────────────────
@@ -593,10 +683,10 @@ fn test_resume_reader_position_restored_after_failed_candidate() {
     );
 }
 
-// ── 13. Early cleanup from first invalid index (mutation matrix d) ───────────
+// No corrupt or surplus chunks may be removed during preparation.
 
 #[test]
-fn test_resume_early_cleanup_removes_old_surplus_after_mismatch() {
+fn test_resume_preserves_corrupt_and_surplus_on_cancel() {
     let temp = common::make_temp_dir();
     let chunk_size = 50u64;
     let buffer_size = 50usize;
@@ -621,8 +711,10 @@ fn test_resume_early_cleanup_removes_old_surplus_after_mismatch() {
     let token = Arc::new(AtomicBool::new(false));
     let token_clone = token.clone();
 
-    let mut reader = Cursor::new(data.clone());
-    // Cancel in write phase right after chunk 1 is written
+    fs::write(bundle_dir.join("part-10000.chk"), b"extra").unwrap();
+    let before = snapshot(&bundle_dir);
+    let mut progress = Vec::new();
+    let mut reader = BoundedReader::new(Cursor::new(data), 3);
     let res = split_with_reader_unstable(
         &mut reader,
         "early_clean.bin",
@@ -631,7 +723,8 @@ fn test_resume_early_cleanup_removes_old_surplus_after_mismatch() {
         buffer_size,
         temp.path(),
         Some(&token),
-        move |ev| {
+        |ev| {
+            progress.push(ev.bytes_processed);
             // Chunk 0 was reused. Chunk 1 is written at bytes_processed = 100.
             if ev.bytes_processed == 100 {
                 token_clone.store(true, Ordering::Relaxed);
@@ -639,22 +732,16 @@ fn test_resume_early_cleanup_removes_old_surplus_after_mismatch() {
         },
     );
 
-    assert!(matches!(res, Err(ChunkerError::Cancelled)));
-
-    // Early cleanup ran from index 1: chunk 1 was rewritten, but chunk 2 MUST BE ABSENT
-    // because early cleanup deleted it before writing started.
-    assert!(bundle_dir.join("part-0000.chk").is_file());
-    assert!(bundle_dir.join("part-0001.chk").is_file());
-    assert!(
-        !bundle_dir.join("part-0002.chk").exists(),
-        "part-0002.chk must be removed by early cleanup before writing starts"
-    );
+    cancelled(res.unwrap_err());
+    assert_eq!(reader.calls(), 3);
+    assert_eq!(progress, [50, 100]);
+    assert_eq!(snapshot(&bundle_dir), before);
 }
 
-// ── 14. Cancellation immediately before early cleanup (mutation matrix e) ────
+// Cancellation from the last reuse callback precedes even the final probe.
 
 #[test]
-fn test_resume_cancellation_immediately_before_early_cleanup() {
+fn test_resume_cancellation_after_last_reuse() {
     let temp = common::make_temp_dir();
     let chunk_size = 50u64;
     let buffer_size = 50usize;
@@ -677,7 +764,9 @@ fn test_resume_cancellation_immediately_before_early_cleanup() {
     let token = Arc::new(AtomicBool::new(false));
     let token_clone = token.clone();
 
-    let mut reader = Cursor::new(data.clone());
+    let before = snapshot(&bundle_dir);
+    let mut progress = Vec::new();
+    let mut reader = BoundedReader::new(Cursor::new(data), 2);
     // All chunks valid; token set from the LAST verified chunk's callback (chunk 1)
     let res = split_with_reader_unstable(
         &mut reader,
@@ -687,20 +776,18 @@ fn test_resume_cancellation_immediately_before_early_cleanup() {
         buffer_size,
         temp.path(),
         Some(&token),
-        move |ev| {
+        |ev| {
+            progress.push(ev.bytes_processed);
             if ev.current_chunk == 1 {
                 token_clone.store(true, Ordering::Relaxed);
             }
         },
     );
 
-    assert!(matches!(res, Err(ChunkerError::Cancelled)));
-    // Surplus chunk must survive: cancellation check immediately before early cleanup fired
-    assert!(
-        surplus.is_file(),
-        "surplus chunk must survive when cancelled before early cleanup"
-    );
-    assert!(!bundle_dir.join("manifest.json").exists());
+    cancelled(res.unwrap_err());
+    assert_eq!(reader.calls(), 2);
+    assert_eq!(progress, [50, 100]);
+    assert_eq!(snapshot(&bundle_dir), before);
 }
 
 // ── 15. Progress semantics and rollback ─────────────────────────────────────
@@ -872,12 +959,17 @@ fn test_resume_chunk_temp_occupied_after_cleanup() {
 
     let tmp_chunk_path = bundle_dir.join("part-0001.chk.tmp");
     let occupied_bytes = b"pre-existing occupied chunk tmp content that must survive".to_vec();
+    let mut expected = snapshot(&bundle_dir);
+    expected.insert(
+        "part-0001.chk.tmp".into(),
+        Entry::File(occupied_bytes.clone()),
+    );
 
     let mut progress_events = Vec::new();
     let tmp_path_for_cb = tmp_chunk_path.clone();
     let occupied_bytes_for_cb = occupied_bytes.clone();
 
-    let mut reader = Cursor::new(data);
+    let mut reader = BoundedReader::new(Cursor::new(data), 2);
     let res = split_with_reader_unstable(
         &mut reader,
         "occupied.bin",
@@ -917,4 +1009,192 @@ fn test_resume_chunk_temp_occupied_after_cleanup() {
     assert_eq!(progress_events.len(), 1);
     assert_eq!(progress_events[0].current_chunk, 0);
     assert_eq!(progress_events[0].bytes_processed, chunk_size);
+    assert_eq!(reader.calls(), 2);
+    assert_eq!(snapshot(&bundle_dir), expected);
+}
+
+#[test]
+fn replacement_probe_failures() {
+    failed_read(b"", 1, &[]);
+    failed_read(b"abcdefgh", 3, &[4, 8]);
+    failed_read(b"12345678", 4, &[4, 8]);
+    failed_read(b"abcdefgh", 2, &[4]);
+}
+
+#[test]
+fn replacement_growth_and_early_end() {
+    for (data, size, reads, progress, kind, message) in [
+        (
+            &b"12345678!"[..],
+            8,
+            4,
+            vec![4, 8],
+            ErrorKind::InvalidData,
+            "Input file grew during split: expected 8 bytes, but read more",
+        ),
+        (
+            b"12345678",
+            6,
+            3,
+            vec![4],
+            ErrorKind::InvalidData,
+            "Input file grew during split: expected 6 bytes, but read more",
+        ),
+        (
+            b"12345",
+            8,
+            4,
+            vec![4, 5],
+            ErrorKind::UnexpectedEof,
+            "File ended prematurely: read 5 bytes, expected 8",
+        ),
+    ] {
+        let temp = common::make_temp_dir();
+        let bundle = initial_split("grow", b"abcdefgh", 4, 4, temp.path());
+        verify_bundle(&bundle, None, |_| {}).unwrap();
+        let before = snapshot(&bundle);
+        let token = Arc::new(AtomicBool::new(false));
+        let mut reader = BoundedReader::new(Cursor::new(data), reads);
+        let mut events = Vec::new();
+        let err = split_with_reader_unstable(
+            &mut reader,
+            "grow",
+            size,
+            4,
+            4,
+            temp.path(),
+            Some(&token),
+            |e| {
+                events.push(e.bytes_processed);
+                if e.bytes_processed == size {
+                    token.store(true, Ordering::Relaxed);
+                }
+            },
+        )
+        .unwrap_err();
+        assert_io(err, kind, message);
+        assert_eq!(reader.calls(), reads);
+        assert_eq!(events, progress);
+        assert_eq!(snapshot(&bundle), before);
+        verify_bundle(&bundle, None, |_| {}).unwrap();
+    }
+}
+
+#[test]
+fn cancelled_retry_keeps_only_the_original_partial_set() {
+    let temp = common::make_temp_dir();
+    let bundle = temp.path().join("retry.chunks");
+    for (stop, reads, expected) in [(4, 1, vec![4]), (8, 2, vec![4, 8]), (12, 4, vec![4, 8, 12])] {
+        let mut reader = BoundedReader::new(Cursor::new(b"abcdefghijkl"), reads);
+        let token = Arc::new(AtomicBool::new(false));
+        let mut events = Vec::new();
+        let err = split_with_reader_unstable(
+            &mut reader,
+            "retry",
+            12,
+            4,
+            4,
+            temp.path(),
+            Some(&token),
+            |e| {
+                events.push(e.bytes_processed);
+                if e.bytes_processed == stop {
+                    token.store(true, Ordering::Relaxed);
+                }
+            },
+        )
+        .unwrap_err();
+        cancelled(err);
+        assert_eq!(reader.calls(), reads);
+        assert_eq!(events, expected);
+        assert_eq!(
+            snapshot(&bundle),
+            BTreeMap::from([("part-0000.chk".into(), Entry::File(b"abcd".to_vec()))])
+        );
+    }
+}
+
+#[test]
+fn damaged_and_manifestless_sets_survive_failed_preparation() {
+    for member in ["manifest.json", "part-10000.chk", "part-0002.chk"] {
+        let temp = common::make_temp_dir();
+        let bundle = temp.path().join("old.chunks");
+        let prior = bundle.join(".chunker-stage-999-2");
+        fs::create_dir_all(&prior).unwrap();
+        fs::write(prior.join("previous"), b"old").unwrap();
+        fs::write(bundle.join(member), b"damaged").unwrap();
+        fs::write(bundle.join("part-9.chk"), b"other").unwrap();
+        let before = snapshot(&bundle);
+        fs::write(bundle.join("manifest.json.tmp"), b"stale").unwrap();
+        let mut reader = BoundedReader::new(
+            FailingReader::new(b"new data".to_vec(), 2, std::io::Error::other("stop")),
+            2,
+        );
+        let mut events = Vec::new();
+        let err = split_with_reader_unstable(&mut reader, "old", 8, 4, 4, temp.path(), None, |e| {
+            events.push(e.bytes_processed)
+        })
+        .unwrap_err();
+        assert_io(err, ErrorKind::Other, "stop");
+        assert_eq!(reader.calls(), 2);
+        assert_eq!(events, [4]);
+        assert_eq!(snapshot(&bundle), before);
+    }
+}
+
+#[test]
+fn replacement_round_trips() {
+    for (data, size, damage, reused, progress) in [
+        (&b"abcd----ijkl"[..], 4, "", 1, vec![4, 7, 10, 12]),
+        (b"abcdefghijkl", 6, "", 0, vec![3, 6, 9, 12]),
+        (b"abcdef", 4, "", 1, vec![4, 6]),
+        (b"", 4, "", 0, vec![]),
+        (b"abcdefghijkl", 4, "", 3, vec![4, 8, 12]),
+        (b"abcdefghijkl", 4, "gap", 1, vec![4, 7, 10, 12]),
+        (b"abcdefghijkl", 4, "corrupt", 1, vec![4, 7, 10, 12]),
+        (b"abcdefghijkl", 4, "no manifest", 3, vec![4, 8, 12]),
+    ] {
+        let temp = common::make_temp_dir();
+        let bundle = initial_split("round", b"abcdefghijkl", 4, 3, temp.path());
+        verify_bundle(&bundle, None, |_| {}).unwrap();
+        match damage {
+            "gap" => fs::remove_file(bundle.join("part-0001.chk")).unwrap(),
+            "corrupt" => fs::write(bundle.join("part-0001.chk"), b"efg!").unwrap(),
+            "no manifest" => fs::remove_file(bundle.join("manifest.json")).unwrap(),
+            _ => {}
+        }
+        fs::write(bundle.join("part-10000.chk"), b"obsolete").unwrap();
+        let mut reader = BoundedReader::new(Cursor::new(data), 16);
+        let mut events = Vec::new();
+        let summary = split_with_reader_unstable(
+            &mut reader,
+            "round",
+            data.len() as u64,
+            size,
+            3,
+            temp.path(),
+            None,
+            |e| {
+                assert_eq!(e.operation, chunker_core::OperationKind::Split);
+                assert_eq!(e.total_bytes, data.len() as u64);
+                assert_eq!(e.total_chunks, data.len().div_ceil(size as usize));
+                assert_eq!(e.current_chunk as u64, (e.bytes_processed - 1) / size);
+                events.push(e.bytes_processed);
+            },
+        )
+        .unwrap();
+        assert_eq!(events, progress);
+        assert_eq!(summary.reused_chunks, reused);
+        let m = load_manifest(&bundle).unwrap();
+        assert_eq!(m.chunk_size_bytes, size);
+        assert_eq!(m.original_file.blake3, blake3::hash(data).to_hex().as_str());
+        assert_eq!(snapshot(&bundle).len(), m.total_chunks + 1);
+        for (chunk, bytes) in m.chunks.iter().zip(data.chunks(size as usize)) {
+            assert_eq!(chunk.blake3, blake3::hash(bytes).to_hex().as_str());
+        }
+        verify_bundle(&bundle, None, |_| {}).unwrap();
+        let dest = temp.path().join("merged");
+        merge_bundle(&bundle, Some(&dest), false, None, |_| {}).unwrap();
+        assert_eq!(read_file_content(&dest), data);
+    }
 }

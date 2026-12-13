@@ -13,6 +13,22 @@ pub fn check_free_space(
     existing_valid_bytes: u64,
     overhead: u64,
 ) -> Result<(), ChunkerError> {
+    check_free_space_with(
+        target_dir,
+        total_bytes,
+        existing_valid_bytes,
+        overhead,
+        |dir| fs4::available_space(dir),
+    )
+}
+
+pub(crate) fn check_free_space_with(
+    target_dir: &Path,
+    total_bytes: u64,
+    existing_valid_bytes: u64,
+    overhead: u64,
+    available_space: impl FnOnce(&Path) -> std::io::Result<u64>,
+) -> Result<(), ChunkerError> {
     let required = total_bytes
         .saturating_sub(existing_valid_bytes)
         .saturating_add(overhead);
@@ -23,7 +39,7 @@ pub fn check_free_space(
         safe_parent(target_dir)
     };
 
-    let available = fs4::available_space(dir)?;
+    let available = available_space(dir)?;
     if available < required {
         return Err(ChunkerError::InsufficientSpace {
             required,
@@ -45,7 +61,7 @@ fn handle_remove_result(res: std::io::Result<()>) -> Result<(), ChunkerError> {
 /// Parses a canonical chunk filename (`format!("part-{idx:04}.chk")`) and returns its index.
 ///
 /// Four digits is the minimum zero-padded width; indexes above 9999 stay valid.
-fn parse_canonical_chunk_index(name: &str) -> Option<usize> {
+pub(crate) fn parse_canonical_chunk_index(name: &str) -> Option<usize> {
     let rest = name.strip_prefix("part-")?.strip_suffix(".chk")?;
     let idx: usize = rest.parse().ok()?;
     if name == format!("part-{idx:04}.chk") {
