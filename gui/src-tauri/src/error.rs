@@ -35,6 +35,22 @@ impl GuiError {
         }
     }
 
+    pub(crate) fn from_merge_selection(err: ChunkerError) -> Self {
+        let ChunkerError::DestinationAlreadyExists(destination) = err else {
+            return Self::from_core(err);
+        };
+        let path = chunker_core::merge::merge_confirmation_path(&destination);
+        let message = match &path {
+            Some(name) => format!("File already exists: {name}"),
+            None => format!("File already exists: {}", destination.display()),
+        };
+        Self {
+            code: "DestinationAlreadyExists".into(),
+            message,
+            path,
+        }
+    }
+
     pub fn from_core(err: ChunkerError) -> Self {
         match err {
             ChunkerError::InvalidArgument(msg) => Self {
@@ -296,6 +312,12 @@ mod tests {
         };
 
         let mapped = GuiError::from(ChunkerError::DestinationAlreadyExists(non_utf8.clone()));
+        assert_eq!(
+            GuiError::from_merge_selection(ChunkerError::DestinationAlreadyExists(
+                non_utf8.clone()
+            )),
+            mapped
+        );
         assert_eq!(mapped.code, "DestinationAlreadyExists");
         assert_eq!(
             mapped.message,

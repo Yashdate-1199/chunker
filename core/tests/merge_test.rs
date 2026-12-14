@@ -1012,6 +1012,15 @@ fn test_wrapper_disk_space_order() {
 
     // Assert the directory at .tmp path was left untouched
     assert!(tmp_path.is_dir());
+
+    // With the same space deficit, the final directory must win instead.
+    std::fs::create_dir(&dest).unwrap();
+    for force in [false, true] {
+        let result = merge_bundle(&bundle_dir, None, force, None, |_| panic!("payload"));
+        destination::directory_error(result, &dest);
+        assert!(tmp_path.is_dir());
+        assert_eq!(std::fs::read_dir(&dest).unwrap().count(), 0);
+    }
 }
 
 #[test]
@@ -1087,48 +1096,418 @@ fn test_wrapper_late_overwrite_check() {
     assert!(!make_tmp_path(&dest).exists());
 }
 
-#[test]
-fn test_wrapper_rename_failure_preserves_dest_and_cleans_tmp() {
-    let temp = common::make_temp_dir();
-    let data = b"rename test data";
-    let bundle = create_bundle_on_disk(temp.path(), "orig.bin", data, 1024 * 1024);
+mod destination {
+    use super::*;
+    use std::fs;
 
-    let out_dir = temp.path().join("out_dir");
-    std::fs::create_dir_all(&out_dir).unwrap();
+    type Outcome = Result<PathBuf, ChunkerError>;
 
-    // Resolved destination will be out_dir.join("orig.bin")
-    let dest_dir = out_dir.join("orig.bin");
-    std::fs::create_dir_all(&dest_dir).unwrap();
-    let nested_file = dest_dir.join("nested.txt");
-    std::fs::write(&nested_file, b"do not overwrite directory").unwrap();
-
-    // Derive expected error from the same rename on a scratch layout
-    let scratch_src = temp.path().join("scratch.tmp");
-    std::fs::write(&scratch_src, b"scratch").unwrap();
-    let scratch_dest = temp.path().join("scratch_dir");
-    std::fs::create_dir_all(&scratch_dest).unwrap();
-    std::fs::write(scratch_dest.join("nested.txt"), b"scratch").unwrap();
-    let scratch_err = std::fs::rename(&scratch_src, &scratch_dest)
-        .expect_err("scratch rename over directory must fail");
-    let expected_kind = scratch_err.kind();
-    let expected_raw = scratch_err.raw_os_error();
-    let expected_msg = format!("I/O error: {}", scratch_err);
-
-    let res = merge_bundle(&bundle, Some(&out_dir), true, None, |_| {});
-    match res {
-        Err(ref err @ ChunkerError::Io(ref io_err)) => {
-            assert_eq!(io_err.kind(), expected_kind);
-            assert_eq!(io_err.raw_os_error(), expected_raw);
-            assert_eq!(err.to_string(), expected_msg);
-        }
-        other => panic!("expected Io error from rename over non-empty directory, got {other:?}"),
+    pub(super) fn directory_error(result: Outcome, dest: &Path) {
+        let err = result.unwrap_err();
+        assert!(
+            matches!(&err,ChunkerError::Io(e) if e.kind()==ErrorKind::IsADirectory),
+            "{err:?}"
+        );
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "I/O error: Merge destination is a directory: {}. Choose another output file or folder.",
+                dest.display()
+            )
+        );
     }
 
-    // Preserved contents
-    assert!(dest_dir.is_dir());
-    assert_eq!(read_fixture(&nested_file), b"do not overwrite directory");
-    // Temp cleaned up
-    assert!(!make_tmp_path(&dest_dir).exists());
+    fn native_error(result: Outcome, expected: &std::io::Error) {
+        let err = result.unwrap_err();
+        let ChunkerError::Io(ref io) = err else {
+            panic!("{err:?}")
+        };
+        assert_eq!(io.kind(), expected.kind());
+        assert_eq!(io.raw_os_error(), expected.raw_os_error());
+        assert_eq!(err.to_string(), format!("I/O error: {expected}"));
+    }
+
+    #[derive(Clone, Copy, PartialEq)]
+    enum Mode {
+        Select,
+        Force,
+        Confirmed,
+    }
+    use Mode::*;
+
+    fn run(
+        mode: Mode,
+        bundle: &Path,
+        dest: &Path,
+        token: Option<&Arc<AtomicBool>>,
+        progress: impl FnMut(chunker_core::ProgressEvent),
+    ) -> Outcome {
+        match mode {
+            Select | Force => merge_bundle(bundle, dest.parent(), mode == Force, token, progress),
+            Confirmed => {
+                chunker_core::merge::merge_confirmed_file(bundle, Some(dest), token, progress)
+            }
+        }
+    }
+
+    #[test]
+    fn final_directory() {
+        for data in [vec![], vec![42; BUFFER_SIZE + 5]] {
+            let temp = common::make_temp_dir();
+            let root = temp.path();
+            let bundle = create_bundle_on_disk(root, "data.bin", &data, BUFFER_SIZE as u64);
+            let dest = root.join("data.bin");
+            fs::create_dir(&dest).unwrap();
+            fs::write(root.join("neighbor"), b"SAFE").unwrap();
+            let members = snapshot_dir_entries(&bundle);
+            let before = snapshot_dir_entries(root);
+            for occupied in [false, true] {
+                if occupied {
+                    fs::write(dest.join("data.bin"), b"KEEP").unwrap();
+                }
+                let children = snapshot_dir_entries(&dest);
+                for output in [None, Some(root)] {
+                    for force in [false, true] {
+                        directory_error(
+                            merge_bundle(&bundle, output, force, None, |_| {
+                                panic!("unexpected progress")
+                            }),
+                            &dest,
+                        );
+                        assert_eq!(snapshot_dir_entries(root), before);
+                        assert_eq!(snapshot_dir_entries(&dest), children);
+                        assert_eq!(snapshot_dir_entries(&bundle), members);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn early_before_temp_and_chunk() {
+        for occupied_tmp in [true, false] {
+            let temp = common::make_temp_dir();
+            let root = temp.path();
+            let bundle = create_bundle_on_disk(root, "data.bin", b"NEW", BUFFER_SIZE as u64);
+            let dest = root.join("data.bin");
+            let tmp = make_tmp_path(&dest);
+            let chunk = bundle.join("part-0000.chk");
+            if occupied_tmp {
+                fs::write(&tmp, b"TEMP").unwrap();
+            } else {
+                fs::remove_file(&chunk).unwrap();
+            }
+            let control = merge_bundle(&bundle, None, true, None, |_| panic!("payload"));
+            if occupied_tmp {
+                let err = control.unwrap_err();
+                assert!(matches!(&err,ChunkerError::Io(e) if e.kind()==ErrorKind::AlreadyExists));
+                assert_eq!(
+                    err.to_string(),
+                    format!(
+                        "I/O error: Temporary file already exists: {}. If it is a leftover from an earlier run, remove it and retry.",
+                        tmp.display()
+                    )
+                );
+            } else {
+                native_error(control, &File::open(&chunk).unwrap_err());
+            }
+            fs::create_dir(&dest).unwrap();
+            for mode in [Force, Select, Confirmed] {
+                directory_error(
+                    run(mode, &bundle, &dest, None, |_| panic!("payload")),
+                    &dest,
+                );
+                assert_eq!(fs::read_dir(&dest).unwrap().count(), 0);
+                if occupied_tmp {
+                    assert_eq!(read_fixture(&tmp), b"TEMP");
+                } else {
+                    assert!(!tmp.exists());
+                }
+            }
+        }
+    }
+
+    fn late_folder(mode: Mode, cancel: bool) {
+        let temp = common::make_temp_dir();
+        let root = temp.path();
+        let bundle = create_bundle_on_disk(root, "data.bin", b"NEW", BUFFER_SIZE as u64);
+        let dest = root.join("data.bin");
+        let child = dest.join("data.bin");
+        let token = Arc::new(AtomicBool::new(false));
+        let mut events = Vec::new();
+        let result = run(mode, &bundle, &dest, Some(&token), |event| {
+            assert!(make_tmp_path(&dest).is_file());
+            events.push((event.current_chunk, event.bytes_processed));
+            fs::create_dir(&dest).unwrap();
+            fs::write(&child, b"KEEP").unwrap();
+            token.store(cancel, Ordering::Release);
+        });
+        assert_eq!(events, [(0, 3)]);
+        directory_error(result, &dest);
+        assert_eq!(read_fixture(&child), b"KEEP");
+        assert!(!make_tmp_path(&dest).exists());
+    }
+
+    #[test]
+    fn late_selected() {
+        late_folder(Select, false);
+    }
+    #[test]
+    fn late_forced() {
+        late_folder(Force, false);
+    }
+    #[test]
+    fn late_confirmed() {
+        late_folder(Confirmed, false);
+    }
+    #[test]
+    fn late_before_cancel() {
+        for mode in [Select, Force, Confirmed] {
+            late_folder(mode, true);
+        }
+    }
+
+    fn folder_redirect(make: impl Fn(&Path, &Path)) {
+        for late in [false, true] {
+            for mode in [Select, Force, Confirmed] {
+                let temp = common::make_temp_dir();
+                let root = temp.path();
+                let bundle = create_bundle_on_disk(root, "data.bin", b"NEW", BUFFER_SIZE as u64);
+                let dest = root.join("data.bin");
+                let target = root.join("target");
+                fs::create_dir(&target).unwrap();
+                fs::write(target.join("data.bin"), b"KEEP").unwrap();
+                if !late {
+                    make(&target, &dest);
+                }
+                let mut events = 0;
+                let result = run(mode, &bundle, &dest, None, |_| {
+                    events += 1;
+                    if late {
+                        make(&target, &dest);
+                    }
+                });
+                assert_eq!(events, usize::from(late));
+                directory_error(result, &dest);
+                assert!(
+                    fs::symlink_metadata(&dest)
+                        .unwrap()
+                        .file_type()
+                        .is_symlink()
+                );
+                assert_eq!(read_fixture(&dest.join("data.bin")), b"KEEP");
+                assert_eq!(fs::read_dir(&target).unwrap().count(), 1);
+                assert!(!make_tmp_path(&dest).exists());
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn junction() {
+        folder_redirect(create_dir_junction);
+    }
+
+    #[test]
+    fn directory_link() {
+        let temp = common::make_temp_dir();
+        if !probe_symlink_kind_1314(temp.path(), "directory_link", create_dir_symlink, true) {
+            return;
+        }
+        folder_redirect(|target, dest| create_dir_symlink(target, dest).unwrap());
+    }
+
+    #[derive(Clone, Copy, PartialEq)]
+    enum Target {
+        File,
+        Missing,
+        Loop,
+        BelowFile,
+    }
+
+    fn link_cases(kind: Target) {
+        let probe = common::make_temp_dir();
+        if !probe_symlink_kind_1314(probe.path(), "link_cases", create_file_symlink, false) {
+            return;
+        }
+        for late in [false, true] {
+            for mode in [Select, Force, Confirmed] {
+                let temp = common::make_temp_dir();
+                let root = temp.path();
+                let bundle = create_bundle_on_disk(root, "data.bin", b"NEW", BUFFER_SIZE as u64);
+                let dest = root.join("data.bin");
+                let file = root.join("original");
+                fs::write(&file, b"KEEP").unwrap();
+                let target = match kind {
+                    Target::File => file.clone(),
+                    Target::Missing => root.join("missing"),
+                    Target::Loop => dest.clone(),
+                    Target::BelowFile => file.join("child"),
+                };
+                let mut target_error = None;
+                let mut insert = || {
+                    create_file_symlink(&target, &dest).unwrap();
+                    let lookup = fs::metadata(&dest);
+                    match kind {
+                        Target::File => assert!(lookup.as_ref().unwrap().is_file()),
+                        Target::Missing => {
+                            assert_eq!(lookup.as_ref().unwrap_err().kind(), ErrorKind::NotFound)
+                        }
+                        Target::Loop => {
+                            assert_ne!(lookup.as_ref().unwrap_err().kind(), ErrorKind::NotFound)
+                        }
+                        Target::BelowFile => {
+                            let k = lookup.as_ref().unwrap_err().kind();
+                            assert!(
+                                k == ErrorKind::NotADirectory
+                                    || (cfg!(windows) && k == ErrorKind::NotFound)
+                            );
+                            write_stderr_marker(&format!("link below file: {k:?}"));
+                        }
+                    }
+                    target_error = lookup.err().filter(|e| e.kind() != ErrorKind::NotFound);
+                };
+                if !late {
+                    insert();
+                }
+                let mut events = 0;
+                let result = run(mode, &bundle, &dest, None, |_| {
+                    events += 1;
+                    if late {
+                        insert();
+                    }
+                });
+                let replace = mode != Select && target_error.is_none();
+                assert_eq!(events, usize::from(late || replace));
+                if let Some(expected) = target_error {
+                    native_error(result, &expected);
+                } else if replace {
+                    assert_eq!(result.unwrap().as_os_str(), dest.as_os_str());
+                    assert_eq!(read_fixture(&dest), b"NEW");
+                } else {
+                    assert_destination_already_exists(result, &dest);
+                }
+                assert_eq!(
+                    fs::symlink_metadata(&dest)
+                        .unwrap()
+                        .file_type()
+                        .is_symlink(),
+                    !replace
+                );
+                assert_eq!(read_fixture(&file), b"KEEP");
+                assert!(!root.join("missing").exists());
+                assert!(!make_tmp_path(&dest).exists());
+            }
+        }
+    }
+
+    #[test]
+    fn live_and_broken_links() {
+        link_cases(Target::File);
+        link_cases(Target::Missing);
+    }
+    #[test]
+    fn link_loop() {
+        link_cases(Target::Loop);
+    }
+    #[test]
+    fn link_below_file() {
+        link_cases(Target::BelowFile);
+    }
+
+    #[test]
+    fn confirmed_error_priority() {
+        use chunker_core::merge::merge_confirmed_file;
+        let temp = common::make_temp_dir();
+        let root = temp.path();
+        let bundle = create_bundle_on_disk(root, "data.bin", b"NEW", BUFFER_SIZE as u64);
+        let manifest = bundle.join("manifest.json");
+        let missing = root.join("absent");
+        let token = Arc::new(AtomicBool::new(true));
+        let check = |bundle: &Path, token| {
+            merge_confirmed_file(bundle, None, token, |_| panic!("unexpected progress"))
+        };
+        let cancelled = check(&missing, Some(&token)).unwrap_err();
+        assert!(matches!(cancelled, ChunkerError::Cancelled));
+        assert_eq!(cancelled.to_string(), "Operation cancelled by user");
+        native_error(
+            check(&missing, None),
+            &File::open(missing.join("manifest.json")).unwrap_err(),
+        );
+        let err = check(&manifest, None).unwrap_err();
+        assert!(matches!(err, ChunkerError::InvalidArgument(_)));
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "Invalid argument: Bundle path must be a directory: {}",
+                manifest.display()
+            )
+        );
+        let mut bad = make_manifest("data.bin", b"NEW", BUFFER_SIZE as u64).0;
+        bad.version = 99;
+        fs::write(&manifest, serde_json::to_vec(&bad).unwrap()).unwrap();
+        let err = check(&bundle, None).unwrap_err();
+        assert!(matches!(err, ChunkerError::InvalidManifest(_)));
+        assert_eq!(
+            err.to_string(),
+            "Invalid manifest: Unsupported version or hash algorithm"
+        );
+        bad.version = 1;
+        fs::write(&manifest, serde_json::to_vec(&bad).unwrap()).unwrap();
+        let err = check(&bundle, None).unwrap_err();
+        assert!(matches!(err, ChunkerError::InvalidArgument(_)));
+        assert_eq!(
+            err.to_string(),
+            "Invalid argument: Confirmed Merge requires a non-empty file path."
+        );
+        assert!(!root.join("data.bin").exists());
+        let invalid = missing.join("file").join(".");
+        let err =
+            merge_confirmed_file(&bundle, Some(&invalid), None, |_| panic!("payload")).unwrap_err();
+        assert!(matches!(err, ChunkerError::InvalidArgument(_)));
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "Invalid argument: Confirmed Merge requires an absolute file path with a filename: {}",
+                invalid.display()
+            )
+        );
+        assert!(!missing.exists());
+    }
+
+    #[test]
+    fn confirmed_member_before_classification() {
+        let temp = common::make_temp_dir();
+        let bundle = create_bundle_on_disk(temp.path(), "data.bin", b"NEW", BUFFER_SIZE as u64);
+        let chunk = bundle.join("part-0000.chk");
+        fs::rename(&chunk, bundle.join("saved")).unwrap();
+        fs::create_dir(&chunk).unwrap();
+        let result = run(Confirmed, &bundle, &chunk, None, |_| panic!("payload"));
+        assert_bundle_member_refusal(result, &chunk);
+        assert_eq!(read_fixture(&bundle.join("saved")), b"NEW");
+        assert_eq!(fs::read_dir(chunk).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn confirmed_members_and_aliases() {
+        let temp = common::make_temp_dir();
+        let root = temp.path();
+        let bundle = create_bundle_on_disk(root, "data.bin", b"NEW", BUFFER_SIZE as u64);
+        let snapshot = snapshot_bundle_members(&bundle, 1);
+        let alias = root.join("alias");
+        #[cfg(windows)]
+        create_dir_junction(&bundle, &alias);
+        #[cfg(unix)]
+        create_dir_symlink(&bundle, &alias).unwrap();
+        for parent in [&bundle, &alias] {
+            for member in ["manifest.json", "part-0000.chk"] {
+                let dest = parent.join(member);
+                let mut events = 0;
+                let result = run(Confirmed, &bundle, &dest, None, |_| events += 1);
+                assert_forced_member_refused(result, &dest, events, &snapshot);
+            }
+        }
+    }
 }
 
 #[test]
