@@ -114,6 +114,47 @@ test('merge overwrite consent: accept retries once with force:true and exact ret
   assert.deepEqual(lockEvents, [true, false]);
 });
 
+test('merge folder refusal ends selection or confirmed retry at the displayed filename', async () => {
+  const path = String.raw`C:\work\out\data.bin`;
+  const folder = {
+    code: 'Io',
+    message: `File system error: Merge destination is a directory: ${path}. Choose another output file or folder.`,
+    path: null,
+  };
+  for (const changed of [false, true]) {
+    const calls = [];
+    const locks = [];
+    const prompts = [];
+    const outcome = await app.executeMergeWithConsent({
+      bundlePath: 'source.chunks',
+      outputPath: changed ? 'out' : '',
+      createProgressChannel: () => `__CHANNEL__:${calls.length + 1}`,
+      onLockChange: value => locks.push(value),
+      invoke: async (command, args) => {
+        calls.push({ command, ...args });
+        if (changed && calls.length === 1) {
+          throw { code: 'DestinationAlreadyExists', message: `File already exists: ${path}`, path };
+        }
+        throw folder;
+      },
+      ask: async (text, options) => {
+        prompts.push({ text, options, locks: [...locks] });
+        return true;
+      },
+    });
+    const first = { command: 'run_merge', bundlePath: 'source.chunks', outputPath: changed ? 'out' : null,
+      force: false, onProgress: '__CHANNEL__:1' };
+    const retry = { ...first, outputPath: path, force: true, onProgress: '__CHANNEL__:2' };
+    assert.deepEqual(calls, changed ? [first, retry] : [first]);
+    assert.deepEqual(prompts, changed ? [{
+      text: `Destination already exists:\n${path}\n\nOverwrite existing file?`,
+      options: { title: 'Confirm Overwrite', kind: 'warning' }, locks: [true],
+    }] : []);
+    assert.deepEqual(outcome, { status: 'error', error: folder });
+    assert.deepEqual(locks, [true, false]);
+  }
+});
+
 test('merge overwrite consent: null or empty path never prompts or retries', async () => {
   for (const badPath of [null, '']) {
     let askCount = 0;

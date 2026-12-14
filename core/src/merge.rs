@@ -1,4 +1,5 @@
 use std::fs::File;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -407,16 +408,90 @@ fn ensure_not_bundle_member(
     }
 }
 
-/// Checks with `symlink_metadata` that `destination` does not exist (including
-/// as a dangling symlink), propagating non-`NotFound` I/O errors unchanged.
-fn ensure_destination_absent(destination: &Path) -> Result<(), ChunkerError> {
-    match std::fs::symlink_metadata(destination) {
-        Ok(_) => Err(ChunkerError::DestinationAlreadyExists(
-            destination.to_path_buf(),
-        )),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(ChunkerError::Io(e)),
+#[derive(Clone, Copy)]
+enum Entry {
+    Directory,
+    Link,
+    #[cfg(windows)]
+    Reparse,
+    Other,
+}
+
+fn inspect_destination(destination: &Path, force: bool) -> Result<(), ChunkerError> {
+    let entry = std::fs::symlink_metadata(destination).map(|meta| {
+        if meta.is_dir() {
+            return Entry::Directory;
+        }
+        if meta.file_type().is_symlink() {
+            return Entry::Link;
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+            if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+                return Entry::Reparse;
+            }
+        }
+        Entry::Other
+    });
+    inspect_entry(destination, force, entry, || {
+        std::fs::metadata(destination).map(|m| m.file_type())
+    })
+}
+
+fn inspect_entry(
+    destination: &Path,
+    force: bool,
+    entry: io::Result<Entry>,
+    target: impl FnOnce() -> io::Result<std::fs::FileType>,
+) -> Result<(), ChunkerError> {
+    let directory = || {
+        ChunkerError::Io(io::Error::new(
+            io::ErrorKind::IsADirectory,
+            format!(
+                "Merge destination is a directory: {}. Choose another output file or folder.",
+                destination.display()
+            ),
+        ))
+    };
+    match entry {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e.into()),
+        Ok(Entry::Directory) => return Err(directory()),
+        // Follow only for classification. Even a dangling link occupies the
+        // name, and rename replaces the link, never the link's target.
+        Ok(Entry::Link) => match target() {
+            Ok(kind) if kind.is_dir() => return Err(directory()),
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        },
+        #[cfg(windows)]
+        Ok(Entry::Reparse) => {
+            let kind = target()?;
+            if kind.is_dir() {
+                return Err(directory());
+            }
+            if !kind.is_file() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "Cannot determine Merge destination type: {}",
+                        destination.display()
+                    ),
+                )
+                .into());
+            }
+        }
+        Ok(Entry::Other) => {}
     }
+    if !force {
+        return Err(ChunkerError::DestinationAlreadyExists(
+            destination.to_owned(),
+        ));
+    }
+    Ok(())
 }
 
 enum DefaultOutputRoute {
@@ -618,6 +693,171 @@ fn sync_output_parent_dir(_parent: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+// Components alone lose a trailing separator or `/.`. Inspect native bytes
+// only for ASCII delimiters; the path sent to the filesystem is never rebuilt.
+fn has_final_name(path: &Path) -> bool {
+    let raw = path.as_os_str().as_encoded_bytes();
+    #[cfg(windows)]
+    let verbatim = raw.starts_with(br"\\?\");
+    #[cfg(windows)]
+    let separator = |b: &u8| *b == b'\\' || (!verbatim && *b == b'/');
+    #[cfg(not(windows))]
+    let separator = |b: &u8| *b == b'/';
+
+    let real_name = |part: &[u8]| !matches!(part, b"" | b"." | b"..");
+    #[cfg(windows)]
+    {
+        // Rust may parse a server alone as a rooted filename, or a mixed-case
+        // verbatim UNC share as a normal component. Require a name below it.
+        let network = if verbatim {
+            raw.get(4..8)
+                .filter(|marker| marker.eq_ignore_ascii_case(br"UNC\"))
+                .map(|_| &raw[8..])
+        } else if raw.len() >= 2
+            && raw[..2].iter().all(separator)
+            && !(raw.get(2) == Some(&b'.') && raw.get(3).is_some_and(separator))
+        {
+            Some(&raw[2..])
+        } else {
+            None
+        };
+        if let Some(tail) = network {
+            let mut parts = tail.split(separator);
+            if !parts.next().is_some_and(real_name)
+                || !parts.next().is_some_and(real_name)
+                || parts.next().is_none()
+            {
+                return false;
+            }
+        }
+    }
+    raw.rsplit(separator).next().is_some_and(real_name)
+        && path.file_name().is_some()
+        && path.parent().is_some()
+}
+
+#[cfg(windows)]
+fn restricted_windows_file(path: &Path) -> bool {
+    use std::path::{Component, Prefix};
+    let raw = path.as_os_str().as_encoded_bytes();
+    let tail = match path.components().next() {
+        Some(Component::Prefix(prefix)) => match prefix.kind() {
+            Prefix::DeviceNS(_) => return true,
+            Prefix::Disk(_)
+            | Prefix::VerbatimDisk(_)
+            | Prefix::UNC(..)
+            | Prefix::VerbatimUNC(..) => &raw[prefix.as_os_str().len()..],
+            _ => raw,
+        },
+        _ => raw,
+    };
+    if tail.contains(&b':') {
+        return true;
+    }
+    if raw.starts_with(br"\\?\") {
+        return false;
+    }
+    let name = path.file_name().unwrap_or_default();
+    if matches!(name.as_encoded_bytes().last(), Some(b'.' | b' ')) {
+        return true;
+    }
+    // Only the reserved stems from validate_plain_filename apply here,
+    // not its wider cross-platform policy for manifest names.
+    let stem = name
+        .as_encoded_bytes()
+        .split(|b| *b == b'.')
+        .next()
+        .unwrap_or_default();
+    let Ok(stem) = std::str::from_utf8(stem) else {
+        return false;
+    };
+    matches!(
+        stem.trim().to_ascii_uppercase().as_bytes(),
+        b"CON"
+            | b"PRN"
+            | b"AUX"
+            | b"NUL"
+            | [b'C', b'O', b'M', b'1'..=b'9']
+            | [b'L', b'P', b'T', b'1'..=b'9']
+    )
+}
+
+fn confirmed_path(path: Option<&Path>) -> Result<&Path, ChunkerError> {
+    let path = path.filter(|p| !p.as_os_str().is_empty()).ok_or_else(|| {
+        ChunkerError::InvalidArgument("Confirmed Merge requires a non-empty file path.".into())
+    })?;
+    if !path.is_absolute() || !has_final_name(path) {
+        return Err(ChunkerError::InvalidArgument(format!(
+            "Confirmed Merge requires an absolute file path with a filename: {}",
+            path.display()
+        )));
+    }
+    #[cfg(windows)]
+    if restricted_windows_file(path) {
+        return Err(ChunkerError::InvalidArgument(format!(
+            "Cannot confirm overwrite for a Windows device, stream, or trailing dot/space path: {}",
+            path.display()
+        )));
+    }
+    Ok(path)
+}
+
+fn consent_path_with(
+    path: &Path,
+    absolute: impl FnOnce(&Path) -> io::Result<PathBuf>,
+) -> Option<String> {
+    let original = path.to_str()?;
+    if path.is_absolute() {
+        confirmed_path(Some(path)).ok()?;
+        return Some(original.to_owned());
+    }
+    // Windows absolute() can erase a trailing dot or turn NUL into a device.
+    if !has_final_name(path) {
+        return None;
+    }
+    #[cfg(windows)]
+    if restricted_windows_file(path) {
+        return None;
+    }
+    let full = absolute(path).ok()?;
+    confirmed_path(Some(&full))
+        .ok()?
+        .to_str()
+        .map(str::to_owned)
+}
+
+/// Prepare the path the desktop can offer for an overwrite retry.
+pub fn merge_confirmation_path(path: &Path) -> Option<String> {
+    consent_path_with(path, |path| std::path::absolute(path))
+}
+
+#[derive(Clone, Copy)]
+enum Destination<'a> {
+    Select {
+        output: Option<&'a Path>,
+        force: bool,
+    },
+    ConfirmedFile(Option<&'a Path>),
+}
+
+/// Restore at the exact filename accepted in an overwrite prompt.
+pub fn merge_confirmed_file<F>(
+    bundle: &Path,
+    output: Option<&Path>,
+    cancel_token: Option<&Arc<AtomicBool>>,
+    on_progress: F,
+) -> Result<PathBuf, ChunkerError>
+where
+    F: FnMut(ProgressEvent),
+{
+    merge(
+        bundle,
+        Destination::ConfirmedFile(output),
+        cancel_token,
+        on_progress,
+    )
+}
+
 /// Merges chunk files from a bundle directory back into the original file.
 ///
 /// If `output` is `None`, the original filename is placed beside the bundle directory.
@@ -633,14 +873,28 @@ pub fn merge_bundle<F>(
 where
     F: FnMut(ProgressEvent),
 {
+    merge(
+        bundle,
+        Destination::Select { output, force },
+        cancel_token,
+        on_progress,
+    )
+}
+
+fn merge(
+    bundle: &Path,
+    request: Destination<'_>,
+    cancel_token: Option<&Arc<AtomicBool>>,
+    on_progress: impl FnMut(ProgressEvent),
+) -> Result<PathBuf, ChunkerError> {
     merge_bundle_inner(
         bundle,
-        output,
-        force,
+        request,
         cancel_token,
         |manifest, dest| ensure_not_bundle_member(bundle, manifest, dest),
         |p| std::fs::canonicalize(p),
         MergeSyncHooks::production(),
+        rename_output,
         on_progress,
     )
 }
@@ -661,12 +915,12 @@ where
 {
     merge_bundle_inner(
         bundle,
-        output,
-        force,
+        Destination::Select { output, force },
         cancel_token,
         |manifest, dest| ensure_not_bundle_member_with_lookup(bundle, manifest, dest, &mut lookup),
         |p| std::fs::canonicalize(p),
         MergeSyncHooks::production(),
+        rename_output,
         on_progress,
     )
 }
@@ -686,26 +940,29 @@ where
 {
     merge_bundle_inner(
         bundle,
-        output,
-        force,
+        Destination::Select { output, force },
         cancel_token,
         |manifest, dest| ensure_not_bundle_member(bundle, manifest, dest),
         canonicalize_bundle,
         MergeSyncHooks::production(),
+        rename_output,
         on_progress,
     )
 }
 
-// Carries production and test injection seams for member checks, canonicalization, sync hooks, and progress.
+fn rename_output(tmp: &Path, destination: &Path) -> io::Result<()> {
+    std::fs::rename(tmp, destination)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn merge_bundle_inner<G, C, S, D, F>(
     bundle: &Path,
-    output: Option<&Path>,
-    force: bool,
+    request: Destination<'_>,
     cancel_token: Option<&Arc<AtomicBool>>,
     check_member: G,
     canonicalize_bundle: C,
     hooks: MergeSyncHooks<S, D>,
+    rename: impl FnOnce(&Path, &Path) -> io::Result<()>,
     on_progress: F,
 ) -> Result<PathBuf, ChunkerError>
 where
@@ -741,14 +998,17 @@ where
 
     // 2. Resolve destination path
     let filename = &manifest.original_file.name;
-    let destination = match output {
-        None => resolve_default_output_parent_with(bundle, canonicalize_bundle)?.join(filename),
-        Some(out) => {
-            if out.is_dir() {
-                out.join(filename)
-            } else {
-                out.to_path_buf()
-            }
+    let (destination, force) = match request {
+        Destination::ConfirmedFile(path) => (confirmed_path(path)?.to_owned(), true),
+        Destination::Select { output, force } => {
+            let path = match output {
+                None => {
+                    resolve_default_output_parent_with(bundle, canonicalize_bundle)?.join(filename)
+                }
+                Some(out) if out.is_dir() => out.join(filename),
+                Some(out) => out.to_owned(),
+            };
+            (path, force)
         }
     };
 
@@ -783,10 +1043,7 @@ where
         check_member(&manifest, &destination)?;
     }
 
-    // Early destination existence check
-    if !force {
-        ensure_destination_absent(&destination)?;
-    }
+    inspect_destination(&destination, force)?;
 
     // 4. Free space check on parent directory
     check_free_space(parent, manifest.original_file.size_bytes, 0, 0)?;
@@ -836,10 +1093,8 @@ where
         (hooks.sync_tmp)(&tmp_file)?;
     }
 
-    // 5. Without force, re-check whether destination exists before rename
-    if !force {
-        ensure_destination_absent(&destination)?;
-    }
+    // A folder or redirect can appear while writing, even with overwrite consent.
+    inspect_destination(&destination, force)?;
 
     // Cancellation check immediately before rename
     if is_cancelled(cancel_token) {
@@ -847,7 +1102,7 @@ where
     }
 
     // Atomically rename temporary file to destination
-    std::fs::rename(&tmp_path, &destination)?;
+    rename(&tmp_path, &destination)?;
 
     // Disarm guard after successful rename
     guard.disarm();
@@ -985,6 +1240,410 @@ mod tests {
     use crate::manifest::{OriginalFileInfo, validate_manifest};
     use crate::split::split_file;
     use std::io::ErrorKind;
+
+    mod consent {
+        use super::*;
+        use std::io;
+
+        #[test]
+        fn inspection_errors_do_not_offer_overwrite() {
+            let path = Path::new("out");
+            for force in [false, true] {
+                for kind in [
+                    ErrorKind::PermissionDenied,
+                    ErrorKind::NotADirectory,
+                    ErrorKind::Other,
+                ] {
+                    let lookup =
+                        inspect_entry(path, force, Err(io::Error::new(kind, "lookup")), || {
+                            panic!("no entry")
+                        });
+                    let target = inspect_entry(path, force, Ok(Entry::Link), || {
+                        Err(io::Error::new(kind, "target"))
+                    });
+                    for (res, source) in [(lookup, "lookup"), (target, "target")] {
+                        let error = res.unwrap_err();
+                        assert!(
+                            matches!(&error,ChunkerError::Io(e) if e.kind()==kind),
+                            "{error:?}"
+                        );
+                        assert_eq!(error.to_string(), format!("I/O error: {source}"));
+                    }
+                }
+            }
+        }
+
+        #[cfg(windows)]
+        #[test]
+        fn reparse_is_not_a_broken_link() {
+            let temp = tempfile::tempdir().unwrap();
+            let path = temp.path().join("cloud");
+            std::fs::write(&path, b"KEEP").unwrap();
+            let file = std::fs::metadata(&path).unwrap().file_type();
+            let dir = std::fs::metadata(temp.path()).unwrap().file_type();
+            let junction = temp.path().join("redirect");
+            let folder = temp.path().join("folder");
+            std::fs::create_dir(&folder).unwrap();
+            let result = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(&junction)
+                .arg(folder)
+                .output()
+                .unwrap();
+            assert!(result.status.success(), "{result:?}");
+            let other = std::fs::symlink_metadata(junction).unwrap().file_type();
+            assert!(other.is_symlink());
+            for force in [false, true] {
+                let check = |target| inspect_entry(&path, force, Ok(Entry::Reparse), || target);
+                for kind in [
+                    ErrorKind::NotFound,
+                    ErrorKind::PermissionDenied,
+                    ErrorKind::NotADirectory,
+                ] {
+                    let error = check(Err(io::Error::new(kind, "cloud"))).unwrap_err();
+                    assert!(
+                        matches!(&error,ChunkerError::Io(e) if e.kind()==kind),
+                        "{error:?}"
+                    );
+                    assert_eq!(error.to_string(), "I/O error: cloud");
+                }
+                let error = check(Ok(other)).unwrap_err();
+                assert!(matches!(&error,ChunkerError::Io(e) if e.kind()==ErrorKind::InvalidInput));
+                assert_eq!(
+                    error.to_string(),
+                    format!(
+                        "I/O error: Cannot determine Merge destination type: {}",
+                        path.display()
+                    )
+                );
+                for res in [
+                    check(Ok(dir)),
+                    inspect_entry(&path, force, Ok(Entry::Directory), || panic!("directory")),
+                ] {
+                    let error = res.unwrap_err();
+                    assert!(
+                        matches!(&error,ChunkerError::Io(e) if e.kind()==ErrorKind::IsADirectory)
+                    );
+                    assert_eq!(
+                        error.to_string(),
+                        format!(
+                            "I/O error: Merge destination is a directory: {}. Choose another output file or folder.",
+                            path.display()
+                        )
+                    );
+                }
+                let result = check(Ok(file));
+                if force {
+                    result.unwrap();
+                } else {
+                    let error = result.unwrap_err();
+                    assert!(
+                        matches!(&error,ChunkerError::DestinationAlreadyExists(p) if p.as_os_str()==path.as_os_str())
+                    );
+                    assert_eq!(
+                        error.to_string(),
+                        format!(
+                            "Destination already exists: {}. Use --force to overwrite.",
+                            path.display()
+                        )
+                    );
+                }
+            }
+        }
+
+        #[test]
+        fn late_inspection_between_sync_and_cancel() {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path();
+            let src = root.join("data.bin");
+            std::fs::write(&src, b"NEW").unwrap();
+            let bundle = split_file(&src, root, BUFFER_SIZE as u64, None, |_| {})
+                .unwrap()
+                .bundle_path;
+            for (i, force) in [None, Some(false), Some(true)].into_iter().enumerate() {
+                let dest = root.join(format!("out{i}"));
+                let request = match force {
+                    Some(force) => Destination::Select {
+                        output: Some(&dest),
+                        force,
+                    },
+                    None => Destination::ConfirmedFile(Some(&dest)),
+                };
+                let token = Arc::new(AtomicBool::new(false));
+                let mut synced = 0;
+                let mut events = 0;
+                let result = merge_bundle_inner(
+                    &bundle,
+                    request,
+                    Some(&token),
+                    |m, d| ensure_not_bundle_member(&bundle, m, d),
+                    |_| panic!("explicit path"),
+                    MergeSyncHooks {
+                        sync_tmp: |file: &File| {
+                            file.sync_all()?;
+                            synced += 1;
+                            std::fs::create_dir(&dest)?;
+                            std::fs::write(dest.join("child"), b"KEEP")?;
+                            token.store(true, std::sync::atomic::Ordering::Release);
+                            Ok(())
+                        },
+                        sync_dir: |_: &Path| panic!("unexpected parent sync"),
+                    },
+                    |_, _| panic!("unexpected rename"),
+                    |_| events += 1,
+                );
+                assert_eq!((synced, events), (1, 1));
+                let error = result.unwrap_err();
+                assert!(
+                    matches!(&error,ChunkerError::Io(e) if e.kind()==ErrorKind::IsADirectory),
+                    "{error:?}"
+                );
+                assert_eq!(
+                    error.to_string(),
+                    format!(
+                        "I/O error: Merge destination is a directory: {}. Choose another output file or folder.",
+                        dest.display()
+                    )
+                );
+                assert_eq!(read_bounded(&dest.join("child"), 8).unwrap(), b"KEEP");
+                assert!(!make_tmp_path(&dest).exists());
+            }
+        }
+
+        fn invalid(path: Option<&Path>, expected: &str) {
+            let error = confirmed_path(path).unwrap_err();
+            assert!(
+                matches!(&error,ChunkerError::InvalidArgument(text) if text==expected),
+                "{error:?}"
+            );
+            assert_eq!(error.to_string(), format!("Invalid argument: {expected}"));
+        }
+
+        fn structural(raw: &str) {
+            invalid(
+                Some(Path::new(raw)),
+                &format!("Confirmed Merge requires an absolute file path with a filename: {raw}"),
+            );
+        }
+
+        #[test]
+        fn filename_required() {
+            for input in [None, Some(Path::new(""))] {
+                invalid(input, "Confirmed Merge requires a non-empty file path.");
+            }
+            structural("relative");
+            for raw in [
+                ".", "..", "/", "file/", "file/.", "file/..", "/file/", "/file/.", "/file/..",
+            ] {
+                structural(raw);
+                assert_eq!(merge_confirmation_path(Path::new(raw)), None, "{raw}");
+            }
+        }
+
+        #[test]
+        fn conversion_is_lossless_and_checked_twice() {
+            let root = std::env::current_dir().unwrap();
+            let raw = root.join("dir").join("..").join("name");
+            assert_eq!(
+                consent_path_with(&raw, |_| panic!("already absolute")).as_deref(),
+                raw.to_str()
+            );
+            let relative = Path::new("out.bin");
+            assert_eq!(
+                consent_path_with(relative, |p| {
+                    assert_eq!(p.as_os_str(), relative.as_os_str());
+                    Err(io::ErrorKind::PermissionDenied.into())
+                }),
+                None
+            );
+            for bad in [PathBuf::from("relative"), root.join("folder").join(".")] {
+                assert_eq!(consent_path_with(relative, |_| Ok(bad)), None);
+            }
+            #[cfg(windows)]
+            let nontext = {
+                use std::os::windows::ffi::OsStringExt;
+                std::ffi::OsString::from_wide(&[0xd800])
+            };
+            #[cfg(unix)]
+            let nontext = {
+                use std::os::unix::ffi::OsStringExt;
+                std::ffi::OsString::from_vec(vec![0xff])
+            };
+            assert_eq!(
+                consent_path_with(Path::new(&nontext), |_| panic!("lossy original")),
+                None
+            );
+            assert_eq!(
+                consent_path_with(relative, |_| Ok(root.join(nontext))),
+                None
+            );
+        }
+
+        #[cfg(windows)]
+        #[test]
+        fn network_and_folder_spellings() {
+            for raw in [
+                r"C:",
+                r"C:.",
+                r"C:..",
+                r"\\?\C:",
+                r"\\.\C:",
+                r"C:\",
+                r"C:\file\.",
+                r"C:/file/..",
+                r"C:/file/",
+                r"C:\file\",
+                r"\\?\C:\file\",
+                r"\\?\C:\file\.",
+                r"\\.",
+                r"\\.\",
+                r"\\?\",
+                r"\\server",
+                r"//server/",
+                r"\\server\",
+                r"\\server\share",
+                r"//server/share/",
+                r"\\server\.",
+                r"//server/..",
+                r"\\server\.\file",
+                r"\\server\..\file",
+                r"\\..\share\file",
+                r"\\\share\file",
+                r"\\server\\file",
+                r"\\?\UNC\server",
+                r"\\?\UNC\server\",
+                r"\\?\UNC\server\share",
+                r"\\?\unc\server\share",
+                r"\\?\UnC\server\share\",
+                r"\\?\unc\server\.",
+                r"\\?\unc\server\..\file",
+                r"\\?\UnC\server\\file",
+                r"\\?\UNC\\share\file",
+                r"\\?\UNC\.\share\file",
+                r"\\?\UNC\server\share/file",
+            ] {
+                structural(raw);
+                assert_eq!(
+                    consent_path_with(Path::new(raw), |_| panic!("conversion of {raw}")),
+                    None,
+                    "{raw}"
+                );
+            }
+            for raw in [r"\file", r"/file", r"C:file"] {
+                structural(raw);
+                let full = consent_path_with(Path::new(raw), |input| {
+                    assert_eq!(input.as_os_str(), raw);
+                    Ok(PathBuf::from(r"C:\file"))
+                });
+                assert_eq!(full.as_deref(), Some(r"C:\file"));
+            }
+            for raw in [
+                r"C:\file",
+                r"\\server\share\file",
+                r"//server/share/file",
+                r"\\?\UNC\server\share\file",
+                r"\\?\unc\server\share\file",
+                r"\\?\C:\name.",
+                r"\\?\C:\name ",
+                r"\\?\C:\NUL.txt",
+                r"\\?\C:\name/",
+                r"C:\dir\COM10.txt",
+            ] {
+                let path = Path::new(raw);
+                assert_eq!(confirmed_path(Some(path)).unwrap().as_os_str(), raw);
+                assert_eq!(merge_confirmation_path(path).as_deref(), Some(raw));
+            }
+        }
+
+        #[cfg(windows)]
+        #[test]
+        fn exclusions_precede_conversion() {
+            for raw in [
+                r"\\.\C:\dir\file",
+                r"//./C:/file",
+                r"\/.\pipe\name",
+                r"C:\out.bin:probe",
+                r"\\?\C:\out:stream",
+                r"\\server\share\file:ads",
+                r"C:\dir:stream\file",
+                r"C:\out.",
+                r"C:\file..",
+                r"C:\...",
+                r"C:\out ",
+                r"C:\NUL",
+                r"C:\nul.txt",
+                r"C:\com1.tar.gz",
+                r"C:\lpt9.txt",
+                r"C:\Con .txt",
+                r"C:\prn",
+                r"C:\Aux.dat",
+            ] {
+                let path = Path::new(raw);
+                invalid(
+                    Some(path),
+                    &format!(
+                        "Cannot confirm overwrite for a Windows device, stream, or trailing dot/space path: {raw}"
+                    ),
+                );
+                assert_eq!(merge_confirmation_path(path), None);
+            }
+            for raw in [
+                "out.bin.",
+                "out.bin ",
+                "NUL",
+                "NUL.txt",
+                "out:probe",
+                "C:file.",
+            ] {
+                assert_eq!(
+                    consent_path_with(Path::new(raw), |_| panic!("unsafe conversion of {raw}")),
+                    None
+                );
+            }
+            assert_eq!(
+                consent_path_with(Path::new("file"), |_| Ok(PathBuf::from(r"C:\NUL"))),
+                None
+            );
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn native_unix_file_and_link_parent() {
+            use std::os::unix::fs::symlink;
+            let cwd = std::env::current_dir().unwrap();
+            let root = tempfile::tempdir_in(&cwd).unwrap();
+            let relative_root = root.path().strip_prefix(&cwd).unwrap();
+            let dir = root.path().join("sub");
+            let nested = dir.join("nested");
+            let link = root.path().join("link");
+            std::fs::create_dir_all(&nested).unwrap();
+            symlink(&nested, &link).unwrap();
+            let src = root.path().join("src");
+            std::fs::write(&src, b"NEW").unwrap();
+            let bundle = split_file(&src, root.path(), BUFFER_SIZE as u64, None, |_| {})
+                .unwrap()
+                .bundle_path;
+            for name in ["file\\", "out.", "out ", "NUL.txt", "file:ads", "..."] {
+                let relative = relative_root.join("link/..").join(name);
+                assert!(relative.is_relative());
+                let path = root.path().join("link/..").join(name);
+                // Following the link before `..` selects sub, not the fixture root.
+                let alternative = root.path().join(name);
+                std::fs::write(&alternative, b"KEEP").unwrap();
+                std::fs::write(dir.join(name), b"OLD").unwrap();
+                assert_eq!(read_bounded(&relative, 8).unwrap(), b"OLD");
+                let prepared = merge_confirmation_path(&relative).unwrap();
+                assert_eq!(prepared, path.to_str().unwrap());
+                let restored =
+                    merge_confirmed_file(&bundle, Some(Path::new(&prepared)), None, |_| {})
+                        .unwrap();
+                assert_eq!(restored.as_os_str(), path.as_os_str());
+                assert_eq!(read_bounded(&dir.join(name), 8).unwrap(), b"NEW");
+                assert_eq!(read_bounded(&alternative, 8).unwrap(), b"KEEP");
+                assert_eq!(std::fs::read_link(&link).unwrap(), nested);
+            }
+        }
+    }
 
     #[test]
     fn test_wrapper_invalid_manifest_precedes_canonicalize_error() {
@@ -1335,8 +1994,10 @@ mod tests {
         let mut guard_seen_dest: Option<PathBuf> = None;
         let returned = merge_bundle_inner(
             &bundle_arg,
-            None,
-            true,
+            Destination::Select {
+                output: None,
+                force: true,
+            },
             None,
             |manifest, dest| {
                 guard_seen_dest = Some(dest.to_path_buf());
@@ -1347,6 +2008,7 @@ mod tests {
                 sync_tmp: File::sync_all,
                 sync_dir: |_: &Path| Ok(()),
             },
+            rename_output,
             |_| {},
         )
         .expect("forced omitted-output merge must succeed");
@@ -1461,8 +2123,10 @@ mod tests {
 
         let res = merge_bundle_inner(
             &summary.bundle_path,
-            Some(&dest_path),
-            true,
+            Destination::Select {
+                output: Some(&dest_path),
+                force: true,
+            },
             None,
             |manifest, dest| ensure_not_bundle_member(&summary.bundle_path, manifest, dest),
             |p| std::fs::canonicalize(p),
@@ -1489,6 +2153,7 @@ mod tests {
                     Ok(())
                 },
             },
+            rename_output,
             |_| {},
         );
 
@@ -1593,8 +2258,10 @@ mod tests {
 
         let returned = merge_bundle_inner(
             &summary.bundle_path,
-            Some(&dest_path),
-            false,
+            Destination::Select {
+                output: Some(&dest_path),
+                force: false,
+            },
             None,
             |manifest, dest| ensure_not_bundle_member(&summary.bundle_path, manifest, dest),
             |p| std::fs::canonicalize(p),
@@ -1610,6 +2277,7 @@ mod tests {
                     Ok(())
                 },
             },
+            rename_output,
             |_| {},
         )
         .expect("merge with directory sync hook must succeed");
@@ -1635,8 +2303,10 @@ mod tests {
 
             let returned = merge_bundle_inner(
                 &bundle_path,
-                Some(Path::new("out.bin")),
-                false,
+                Destination::Select {
+                    output: Some(Path::new("out.bin")),
+                    force: false,
+                },
                 None,
                 |manifest, dest| ensure_not_bundle_member(&bundle_path, manifest, dest),
                 |p| std::fs::canonicalize(p),
@@ -1650,6 +2320,7 @@ mod tests {
                         Ok(())
                     },
                 },
+                rename_output,
                 |_| {},
             )
             .expect("bare relative output merge must succeed");
@@ -1727,8 +2398,10 @@ mod tests {
 
         let res = merge_bundle_inner(
             &summary.bundle_path,
-            Some(&dest_path),
-            true,
+            Destination::Select {
+                output: Some(&dest_path),
+                force: true,
+            },
             None,
             |manifest, dest| ensure_not_bundle_member(&summary.bundle_path, manifest, dest),
             |p| std::fs::canonicalize(p),
@@ -1741,6 +2414,7 @@ mod tests {
                     Err(std::io::Error::other("forced dir sync error"))
                 },
             },
+            rename_output,
             |_| {},
         );
 
@@ -1807,8 +2481,10 @@ mod tests {
 
         let res = merge_bundle_inner(
             &summary.bundle_path,
-            Some(&dest_path),
-            false,
+            Destination::Select {
+                output: Some(&dest_path),
+                force: false,
+            },
             None,
             |manifest, dest| ensure_not_bundle_member(&summary.bundle_path, manifest, dest),
             |p| std::fs::canonicalize(p),
@@ -1819,6 +2495,7 @@ mod tests {
                     Err(std::io::Error::from_raw_os_error(5))
                 },
             },
+            rename_output,
             |_| {},
         );
 
@@ -1848,54 +2525,81 @@ mod tests {
 
     #[test]
     fn test_wrapper_failed_rename_never_calls_dir_sync_and_cleans_tmp() {
-        let temp = tempfile::tempdir().unwrap();
-        let staging = temp.path().join("staging");
-        let bundle_parent = temp.path().join("bundle_parent");
-        let dest_dir = temp.path().join("dest");
-        std::fs::create_dir_all(&staging).unwrap();
-        std::fs::create_dir_all(&bundle_parent).unwrap();
-        std::fs::create_dir_all(&dest_dir).unwrap();
+        for force in [false, true] {
+            let temp = tempfile::tempdir().unwrap();
+            let staging = temp.path().join("staging");
+            let bundle_parent = temp.path().join("bundle_parent");
+            let dest_dir = temp.path().join("dest");
+            std::fs::create_dir_all(&staging).unwrap();
+            std::fs::create_dir_all(&bundle_parent).unwrap();
+            std::fs::create_dir_all(&dest_dir).unwrap();
 
-        let src_path = staging.join("sample.bin");
-        std::fs::write(&src_path, b"rename failure skips dir sync").unwrap();
-        let summary = split_file(&src_path, &bundle_parent, 1024 * 1024, None, |_| {}).unwrap();
+            let src_path = staging.join("sample.bin");
+            std::fs::write(&src_path, b"rename failure skips dir sync").unwrap();
+            let summary = split_file(&src_path, &bundle_parent, 1024 * 1024, None, |_| {}).unwrap();
 
-        let dest_path = dest_dir.join("restored.bin");
-        let expected_tmp = make_tmp_path(&dest_path);
-        let mut tmp_sync_calls = 0usize;
-        let mut dir_sync_calls = 0usize;
+            let dest_path = dest_dir.join("restored.bin");
+            let expected_tmp = make_tmp_path(&dest_path);
+            let mut tmp_sync_calls = 0usize;
+            let mut dir_sync_calls = 0usize;
+            let mut renames = 0;
+            let control = dest_dir.join("control");
+            let scratch = dest_dir.join("scratch");
+            std::fs::create_dir(&control).unwrap();
+            std::fs::write(control.join("child"), b"sentinel").unwrap();
+            std::fs::write(&scratch, b"scratch").unwrap();
+            let expected = std::fs::rename(scratch, control).unwrap_err();
 
-        let res = merge_bundle_inner(
-            &summary.bundle_path,
-            Some(&dest_path),
-            true,
-            None,
-            |manifest, dest| ensure_not_bundle_member(&summary.bundle_path, manifest, dest),
-            |p| std::fs::canonicalize(p),
-            MergeSyncHooks {
-                sync_tmp: |tmp_file: &File| {
-                    tmp_sync_calls += 1;
-                    tmp_file.sync_all()?;
-                    // Create a directory at dest_path so rename fails across platforms.
-                    std::fs::create_dir(&dest_path)?;
-                    Ok(())
+            let res = merge_bundle_inner(
+                &summary.bundle_path,
+                Destination::Select {
+                    output: Some(&dest_path),
+                    force,
                 },
-                sync_dir: |_: &Path| {
-                    dir_sync_calls += 1;
-                    Ok(())
+                None,
+                |manifest, dest| ensure_not_bundle_member(&summary.bundle_path, manifest, dest),
+                |p| std::fs::canonicalize(p),
+                MergeSyncHooks {
+                    sync_tmp: |tmp_file: &File| {
+                        tmp_sync_calls += 1;
+                        tmp_file.sync_all()
+                    },
+                    sync_dir: |_: &Path| {
+                        dir_sync_calls += 1;
+                        Ok(())
+                    },
                 },
-            },
-            |_| {},
-        );
+                |tmp, dest| {
+                    assert_eq!(tmp.as_os_str(), expected_tmp.as_os_str());
+                    assert_eq!(dest.as_os_str(), dest_path.as_os_str());
+                    assert_eq!(
+                        read_bounded(tmp, 64).unwrap(),
+                        b"rename failure skips dir sync"
+                    );
+                    std::fs::create_dir(dest).unwrap();
+                    std::fs::write(dest.join("child"), b"KEEP").unwrap();
+                    renames += 1;
+                    std::fs::rename(tmp, dest)
+                },
+                |_| {},
+            );
 
-        assert_eq!(tmp_sync_calls, 1);
-        assert_eq!(
-            dir_sync_calls, 0,
-            "dir sync must never run on failed rename"
-        );
-        assert!(matches!(res, Err(ChunkerError::Io(_))), "got {res:?}");
-        assert!(!expected_tmp.exists());
-        assert!(dest_path.is_dir());
+            assert_eq!(renames, 1);
+            assert_eq!(tmp_sync_calls, 1);
+            assert_eq!(
+                dir_sync_calls, 0,
+                "dir sync must never run on failed rename"
+            );
+            let error = res.unwrap_err();
+            let ChunkerError::Io(ref native) = error else {
+                panic!("{error:?}")
+            };
+            assert_eq!(native.kind(), expected.kind());
+            assert_eq!(native.raw_os_error(), expected.raw_os_error());
+            assert_eq!(error.to_string(), format!("I/O error: {expected}"));
+            assert!(!expected_tmp.exists());
+            assert_eq!(read_bounded(&dest_path.join("child"), 8).unwrap(), b"KEEP");
+        }
     }
 
     #[test]
@@ -1920,8 +2624,10 @@ mod tests {
 
         let res = merge_bundle_inner(
             &summary.bundle_path,
-            Some(&dest_path),
-            false,
+            Destination::Select {
+                output: Some(&dest_path),
+                force: false,
+            },
             Some(&token),
             |manifest, dest| ensure_not_bundle_member(&summary.bundle_path, manifest, dest),
             |p| std::fs::canonicalize(p),
@@ -1937,6 +2643,7 @@ mod tests {
                     Ok(())
                 },
             },
+            rename_output,
             |_| {},
         );
 
@@ -1968,8 +2675,10 @@ mod tests {
         let mut ok_dir_calls = 0usize;
         let res_ok = merge_bundle_inner(
             &summary.bundle_path,
-            Some(&dest_ok),
-            false,
+            Destination::Select {
+                output: Some(&dest_ok),
+                force: false,
+            },
             Some(&token_ok),
             |manifest, dest| ensure_not_bundle_member(&summary.bundle_path, manifest, dest),
             |p| std::fs::canonicalize(p),
@@ -1981,6 +2690,7 @@ mod tests {
                     Ok(())
                 },
             },
+            rename_output,
             |_| {},
         );
         assert_eq!(ok_dir_calls, 1);
@@ -1993,8 +2703,10 @@ mod tests {
         let mut err_dir_calls = 0usize;
         let res_err = merge_bundle_inner(
             &summary.bundle_path,
-            Some(&dest_err),
-            false,
+            Destination::Select {
+                output: Some(&dest_err),
+                force: false,
+            },
             Some(&token_err),
             |manifest, dest| ensure_not_bundle_member(&summary.bundle_path, manifest, dest),
             |p| std::fs::canonicalize(p),
@@ -2006,6 +2718,7 @@ mod tests {
                     Err(std::io::Error::other("post-rename failure beats cancel"))
                 },
             },
+            rename_output,
             |_| {},
         );
         assert_eq!(err_dir_calls, 1);
@@ -2180,8 +2893,10 @@ mod tests {
 
         let res = merge_bundle_inner(
             &summary.bundle_path,
-            Some(&dest_path),
-            false,
+            Destination::Select {
+                output: Some(&dest_path),
+                force: false,
+            },
             None,
             |manifest, dest| ensure_not_bundle_member(&summary.bundle_path, manifest, dest),
             |p| std::fs::canonicalize(p),
@@ -2203,6 +2918,7 @@ mod tests {
                     )
                 },
             },
+            rename_output,
             |_| {},
         );
 

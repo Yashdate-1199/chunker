@@ -108,8 +108,8 @@ where
     decision
 }
 
-async fn dispatch_job<T, W>(
-    app: tauri::AppHandle,
+async fn dispatch_job<R: tauri::Runtime, T, W>(
+    app: tauri::AppHandle<R>,
     runner: &JobRunner,
     work: W,
 ) -> Result<T, GuiError>
@@ -188,8 +188,8 @@ async fn run_verify(
 }
 
 #[tauri::command]
-async fn run_merge(
-    app: tauri::AppHandle,
+async fn run_merge<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
     state: tauri::State<'_, JobRunner>,
     bundle_path: PathBuf,
     output_path: Option<PathBuf>,
@@ -319,6 +319,115 @@ pub fn run() {
             );
         }
     });
+}
+
+#[cfg(test)]
+mod merge_command {
+    use super::*;
+    use serde_json::{Value, json};
+    use std::sync::{Arc, Mutex, mpsc};
+    use std::time::Duration;
+    use tauri::ipc::{CallbackFn, InvokeResponse, InvokeResponseBody};
+    use tauri::test::{INVOKE_KEY, mock_builder, mock_context, noop_assets};
+
+    pub(super) fn session() -> impl Fn(Value) -> (Result<Value, Value>, Vec<Value>) {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let sink = events.clone();
+        let app = mock_builder()
+            .manage(JobRunner::new())
+            .invoke_handler(tauri::generate_handler![run_merge])
+            .channel_interceptor(move |_, channel, index, body| {
+                let InvokeResponseBody::Json(text) = body else {
+                    panic!("expected JSON progress");
+                };
+                let event: Value = serde_json::from_str(text).unwrap();
+                sink.lock().unwrap().push(json!([channel.0, index, event]));
+                true
+            })
+            .build(mock_context(noop_assets()))
+            .unwrap();
+        let window = tauri::WebviewWindowBuilder::new(&app, "main", Default::default())
+            .build()
+            .unwrap();
+        move |body| {
+            let _keep_alive = &app;
+            let (tx, rx) = mpsc::sync_channel(1);
+            let url = if cfg!(windows) {
+                "http://tauri.localhost"
+            } else {
+                "tauri://localhost"
+            };
+            window.clone().on_message(
+                tauri::webview::InvokeRequest {
+                    cmd: "run_merge".into(),
+                    callback: CallbackFn(10),
+                    error: CallbackFn(11),
+                    url: url.parse().unwrap(),
+                    body: body.into(),
+                    headers: Default::default(),
+                    invoke_key: INVOKE_KEY.into(),
+                },
+                Box::new(move |_, _, response, _, _| tx.send(response).unwrap()),
+            );
+            let response = match rx.recv_timeout(Duration::from_secs(10)).unwrap() {
+                InvokeResponse::Ok(body) => Ok(body.deserialize().unwrap()),
+                InvokeResponse::Err(error) => Err(error.0),
+            };
+            (response, std::mem::take(&mut *events.lock().unwrap()))
+        }
+    }
+
+    #[test]
+    fn changed_folder_is_not_a_new_selection() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let file = root.join("data.bin");
+        std::fs::write(&file, b"NEW").unwrap();
+        let bundle = chunker_core::split_file(&file, root, 1 << 20, None, |_| {})
+            .unwrap()
+            .bundle_path;
+        std::fs::write(&file, b"OLD").unwrap();
+        let send = session();
+        let request = |output: &std::path::Path, force, channel: u32| {
+            send(
+                json!({"bundlePath": bundle, "outputPath": output, "force": force,
+                        "onProgress": format!("__CHANNEL__:{channel}")}),
+            )
+        };
+        let (first, events) = request(root, false, 1);
+        assert!(events.is_empty());
+        let error = first.unwrap_err();
+        assert_eq!(
+            error,
+            json!({"code":"DestinationAlreadyExists","path":file,
+            "message":format!("File already exists: {}", file.display())})
+        );
+        let saved = root.join("saved");
+        std::fs::rename(&file, &saved).unwrap();
+        std::fs::create_dir(&file).unwrap();
+        let child = file.join("data.bin");
+        std::fs::write(&child, b"KEEP").unwrap();
+        let retry = std::path::Path::new(error["path"].as_str().unwrap());
+        let (second, events) = request(retry, true, 2);
+        assert_eq!(std::fs::read_to_string(&child).unwrap(), "KEEP");
+        assert_eq!(std::fs::read_to_string(&saved).unwrap(), "OLD");
+        assert!(events.is_empty());
+        assert_eq!(
+            second.as_ref().unwrap_err(),
+            &json!({"code":"Io","path":null,
+            "message":format!("File system error: Merge destination is a directory: {}. Choose another output file or folder.", file.display())})
+        );
+        assert_eq!(request(root, false, 3), (second, vec![]));
+        std::fs::rename(&file, root.join("aside")).unwrap();
+        let (result, events) = request(retry, true, 4);
+        assert_eq!(result.unwrap(), json!({"destination_path":file}));
+        assert_eq!(std::fs::read_to_string(file).unwrap(), "NEW");
+        assert_eq!(
+            events,
+            [json!([4, 0, {"operation":"Merge","current_chunk":0,
+            "total_chunks":1,"bytes_processed":3,"total_bytes":3}])]
+        );
+    }
 }
 
 #[cfg(test)]

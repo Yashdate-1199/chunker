@@ -4,6 +4,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
+use chunker_core::merge::merge_confirmed_file;
 use chunker_core::{
     ChunkerError, OperationKind, ProgressEvent, merge_bundle, safe_parent, split_file,
     verify_bundle,
@@ -443,10 +444,14 @@ pub fn execute_merge_with_guard(
 ) -> Result<MergeResult, GuiError> {
     let token = guard.cancel_token();
     let mut throttler = ThrottledProgress::new(sink);
-    let destination_path = merge_bundle(bundle_path, output_path, force, Some(&token), |event| {
-        throttler.on_event(&event);
-    })
-    .map_err(GuiError::from_core)?;
+    let progress = |event| throttler.on_event(&event);
+    let destination_path = if force {
+        merge_confirmed_file(bundle_path, output_path, Some(&token), progress)
+            .map_err(GuiError::from_core)?
+    } else {
+        merge_bundle(bundle_path, output_path, false, Some(&token), progress)
+            .map_err(GuiError::from_merge_selection)?
+    };
 
     Ok(MergeResult { destination_path })
 }
@@ -1031,6 +1036,278 @@ mod tests {
         assert_eq!(precancel_err.code, "Cancelled");
         assert_eq!(precancel_err.message, "Operation cancelled.");
         drop(guard);
+    }
+
+    #[test]
+    fn confirmed_empty_directory_refuses_before_progress() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let src = root.join("data.bin");
+        write_fixture(&src, b"NEW");
+        let bundle = chunker_core::split_file(&src, root, ONE_MIB as u64, None, |_| {})
+            .unwrap()
+            .bundle_path;
+        let out = root.join("empty");
+        fs::create_dir(&out).unwrap();
+        let mut sink = VecProgressSink::default();
+        let error = JobRunner::new()
+            .execute_merge(&bundle, Some(&out), true, &mut sink)
+            .unwrap_err();
+        assert_eq!(error.code, "Io");
+        assert_eq!(
+            error.message,
+            format!(
+                "File system error: Merge destination is a directory: {}. Choose another output file or folder.",
+                out.display()
+            )
+        );
+        assert_eq!(error.path, None);
+        assert!(sink.events.is_empty());
+        assert_eq!(fs::read_dir(out).unwrap().count(), 0);
+        assert_eq!(read_fixture_bytes(&src), b"NEW");
+    }
+
+    #[test]
+    fn invalid_confirmation_keeps_earlier_errors() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let runner = JobRunner::new();
+        let mut sink = VecProgressSink::default();
+        let missing = root.join("missing");
+        let guard = runner.begin_job().unwrap();
+        runner.cancel();
+        let err = execute_merge_with_guard(&guard, &missing, None, true, &mut sink).unwrap_err();
+        assert_eq!(
+            (err.code.as_str(), err.message.as_str(), err.path),
+            ("Cancelled", "Operation cancelled.", None)
+        );
+        drop(guard);
+        let open_err = File::open(missing.join("manifest.json")).unwrap_err();
+        let err = runner
+            .execute_merge(&missing, None, true, &mut sink)
+            .unwrap_err();
+        assert_eq!(err.code, "Io");
+        assert_eq!(err.message, format!("File system error: {open_err}"));
+        assert_eq!(err.path, None);
+        let manifest = root.join("manifest.json");
+        write_fixture(&manifest, b"{");
+        let err = runner
+            .execute_merge(&manifest, None, true, &mut sink)
+            .unwrap_err();
+        assert_eq!(err.code, "InvalidArgument");
+        assert_eq!(
+            err.message,
+            format!(
+                "Invalid input: Bundle path must be a directory: {}",
+                manifest.display()
+            )
+        );
+        assert_eq!(err.path, None);
+        let err = runner
+            .execute_merge(root, None, true, &mut sink)
+            .unwrap_err();
+        assert_eq!(err.code, "Manifest");
+        assert_eq!(
+            err.message,
+            "Could not read manifest.json: EOF while parsing an object at line 1 column 1"
+        );
+        assert_eq!(err.path, None);
+        assert!(sink.events.is_empty());
+        assert_eq!(read_fixture_bytes(&manifest), b"{");
+    }
+
+    #[test]
+    fn relative_consent_preserves_inherited_working_directory() {
+        use std::process::{Command, Stdio};
+
+        const TEST: &str = "runner::tests::relative_consent_and_direct_retries";
+        for setting in [None, Some("0"), Some("1")] {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path();
+            write_fixture(&root.join("data.bin"), b"KEEP");
+            write_fixture(&root.join("late.bin"), b"SAFE");
+            let listing = || {
+                let mut names = fs::read_dir(root)
+                    .unwrap()
+                    .map(|entry| entry.unwrap().file_name())
+                    .collect::<Vec<_>>();
+                names.sort();
+                names
+            };
+            let before = listing();
+            let mut command = Command::new(std::env::current_exe().unwrap());
+            command
+                .args(["--exact", TEST, "--nocapture"])
+                .current_dir(root)
+                .env_remove("CHUNKER_CONSENT_CWD")
+                .stdout(Stdio::piped());
+            if let Some(value) = setting {
+                command.env("CHUNKER_CONSENT_CWD", value);
+            }
+            let mut child = command.spawn().unwrap();
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while child.try_wait().unwrap().is_none() {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    child.wait().unwrap();
+                    panic!("{TEST} timed out with setting {setting:?}");
+                }
+                std::thread::yield_now();
+            }
+            let result = child.wait_with_output().unwrap();
+            assert_eq!(
+                read_fixture_bytes(&root.join("data.bin")),
+                b"KEEP",
+                "{setting:?}"
+            );
+            assert_eq!(
+                read_fixture_bytes(&root.join("late.bin")),
+                b"SAFE",
+                "{setting:?}"
+            );
+            assert_eq!(listing(), before, "{setting:?}");
+            let stdout = String::from_utf8(result.stdout).unwrap();
+            assert!(result.status.success(), "{setting:?}: {stdout}");
+            assert!(stdout.contains(&format!("test {TEST} ... ok")), "{stdout}");
+            assert!(
+                stdout.contains("test result: ok. 1 passed; 0 failed; 0 ignored;"),
+                "{stdout}"
+            );
+        }
+    }
+
+    #[test]
+    fn relative_consent_and_direct_retries() {
+        // Keep the input paths relative without taking ownership of the working directory.
+        let cwd = std::env::current_dir().unwrap();
+        let temp = tempfile::tempdir_in(&cwd).unwrap();
+        let root = temp.path();
+        let relative_root = root.strip_prefix(&cwd).unwrap();
+        let src = root.join("data.bin");
+        write_fixture(&src, b"NEW");
+        let out = relative_root.join("out");
+        fs::create_dir(&out).unwrap();
+        let bundle = chunker_core::split_file(&src, &out, ONE_MIB as u64, None, |_| {})
+            .unwrap()
+            .bundle_path;
+        assert!(bundle.is_relative());
+        let dest = root.join("out").join("data.bin");
+        let runner = JobRunner::new();
+        let mut sink = VecProgressSink::default();
+        for selected in [None, Some(out.as_path())] {
+            write_fixture(&dest, b"OLD");
+            let err = runner
+                .execute_merge(&bundle, selected, false, &mut sink)
+                .unwrap_err();
+            assert_eq!(err.code, "DestinationAlreadyExists");
+            assert_eq!(
+                err.message,
+                format!("File already exists: {}", dest.display())
+            );
+            assert_eq!(err.path.as_deref(), dest.to_str());
+            assert_eq!(read_fixture_bytes(&dest), b"OLD");
+            assert!(sink.events.is_empty());
+            let result = runner
+                .execute_merge(&bundle, err.path.as_deref().map(Path::new), true, &mut sink)
+                .unwrap();
+            assert_eq!(result.destination_path.as_os_str(), dest.as_os_str());
+            assert_eq!(read_fixture_bytes(&dest), b"NEW");
+            assert_eq!(sink.events.len(), 1);
+            sink.events.clear();
+        }
+        let relative = out.join("data.bin");
+        for input in [None, Some(Path::new("")), Some(&relative)] {
+            let error = runner
+                .execute_merge(&bundle, input, true, &mut sink)
+                .unwrap_err();
+            let message = if input == Some(&relative) {
+                format!(
+                    "Invalid input: Confirmed Merge requires an absolute file path with a filename: {}",
+                    relative.display()
+                )
+            } else {
+                "Invalid input: Confirmed Merge requires a non-empty file path.".to_owned()
+            };
+            assert_eq!(error.code, "InvalidArgument");
+            assert_eq!(error.message, message);
+            assert_eq!(error.path, None);
+            assert!(sink.events.is_empty());
+        }
+        assert_eq!(read_fixture_bytes(&dest), b"NEW");
+        assert_eq!(fs::read_dir(out).unwrap().count(), 2);
+
+        // A file appearing after the payload still needs an absolute prompt.
+        struct OccupyOnProgress<'a> {
+            path: &'a Path,
+            calls: usize,
+        }
+        impl ProgressSink for OccupyOnProgress<'_> {
+            fn emit(&mut self, event: ProgressPayload) {
+                assert_eq!(event.bytes_processed, 3);
+                self.calls += 1;
+                write_fixture(self.path, b"KEEP");
+            }
+        }
+        let late = root.join("late.bin");
+        let mut occupy = OccupyOnProgress {
+            path: &late,
+            calls: 0,
+        };
+        let relative_late = relative_root.join("late.bin");
+        let err = runner
+            .execute_merge(&bundle, Some(&relative_late), false, &mut occupy)
+            .unwrap_err();
+        assert_eq!(occupy.calls, 1);
+        assert_eq!(err.code, "DestinationAlreadyExists");
+        assert_eq!(
+            err.message,
+            format!("File already exists: {}", late.display())
+        );
+        assert_eq!(err.path.as_deref(), late.to_str());
+        assert_eq!(read_fixture_bytes(&late), b"KEEP");
+        assert!(!root.join("late.bin.tmp").exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn ordinary_alias_collision_cannot_prompt() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let src = root.join("data.bin");
+        write_fixture(&src, b"NEW");
+        let bundle = chunker_core::split_file(&src, root, ONE_MIB as u64, None, |_| {})
+            .unwrap()
+            .bundle_path;
+        write_fixture(&src, b"KEEP");
+        let runner = JobRunner::new();
+        let mut sink = VecProgressSink::default();
+        for spelling in ["data.bin.", "data.bin "] {
+            let path = root.join(spelling);
+            assert_eq!(read_fixture_bytes(&path), b"KEEP");
+            let err = runner
+                .execute_merge(&bundle, Some(&path), false, &mut sink)
+                .unwrap_err();
+            assert_eq!(err.code, "DestinationAlreadyExists");
+            assert_eq!(
+                err.message,
+                format!("File already exists: {}", path.display())
+            );
+            assert_eq!(err.path, None);
+            let err = runner
+                .execute_merge(&bundle, Some(&path), true, &mut sink)
+                .unwrap_err();
+            assert_eq!(err.code, "InvalidArgument");
+            assert_eq!(
+                err.message,
+                format!(
+                    "Invalid input: Cannot confirm overwrite for a Windows device, stream, or trailing dot/space path: {}",
+                    path.display()
+                )
+            );
+            assert_eq!(err.path, None);
+            assert_eq!(read_fixture_bytes(&src), b"KEEP");
+            assert!(sink.events.is_empty());
+        }
     }
 
     #[test]

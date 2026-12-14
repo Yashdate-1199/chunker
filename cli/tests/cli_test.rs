@@ -231,6 +231,102 @@ fn test_cli_missing_input_split() {
 }
 
 #[test]
+fn merge_final_folder_is_not_overwrite_consent() {
+    use std::fs;
+
+    for payload in [vec![], vec![42; (1 << 20) + 5]] {
+        let temp = tempfile::tempdir().unwrap();
+        let input = temp.path().join("data.bin");
+        let out = temp.path().join("out");
+        fs::write(&input, &payload).unwrap();
+        fs::create_dir(&out).unwrap();
+        let split = chunker_bin()
+            .arg("split")
+            .arg(&input)
+            .arg("--output")
+            .arg(&out)
+            .args(["--chunk-size", "1"])
+            .output()
+            .unwrap();
+        let bundle = out.join("data.bin.chunks");
+        assert_eq!(split.status.code(), Some(0));
+        assert_eq!(
+            split.stdout,
+            format!("Created bundle: {}\n", bundle.display()).as_bytes()
+        );
+        assert!(split.stderr.is_empty());
+        let dest = out.join("data.bin");
+        fs::create_dir(&dest).unwrap();
+        let child = dest.join("data.bin");
+        fs::write(out.join("neighbor"), b"SAFE").unwrap();
+        let expected = format!(
+            "error: I/O error: Merge destination is a directory: {}. Choose another output file or folder.\n",
+            dest.display()
+        );
+        for occupied in [false, true] {
+            if occupied {
+                fs::write(&child, b"KEEP").unwrap();
+            }
+            for explicit in [false, true] {
+                for force in [false, true] {
+                    let mut cmd = chunker_bin();
+                    cmd.arg("merge").arg(&bundle);
+                    if explicit {
+                        cmd.arg("--output").arg(&out);
+                    }
+                    if force {
+                        cmd.arg("--force");
+                    }
+                    let res = cmd.output().unwrap();
+                    assert_eq!(res.status.code(), Some(1));
+                    assert!(res.stdout.is_empty());
+                    assert_eq!(res.stderr, expected.as_bytes());
+                    assert_eq!(fs::read_dir(&out).unwrap().count(), 3);
+                    assert_eq!(fs::read_dir(&dest).unwrap().count(), usize::from(occupied));
+                    if occupied {
+                        assert_eq!(read_file_bytes(&child), b"KEEP");
+                    }
+                    assert_eq!(read_file_bytes(&out.join("neighbor")), b"SAFE");
+                    assert_eq!(read_file_bytes(&input), payload);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn forced_merge_still_selects_folder() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let src = root.join("data.bin");
+    std::fs::write(&src, b"NEW").unwrap();
+    let split = chunker_bin().arg("split").arg(&src).output().unwrap();
+    let bundle = root.join("data.bin.chunks");
+    assert_eq!(split.status.code(), Some(0));
+    assert_eq!(
+        split.stdout,
+        format!("Created bundle: {}\n", bundle.display()).as_bytes()
+    );
+    assert!(split.stderr.is_empty());
+    std::fs::write(&src, b"OLD").unwrap();
+    let res = chunker_bin()
+        .arg("merge")
+        .arg(bundle)
+        .args(["--force", "--output"])
+        .arg(root)
+        .output()
+        .unwrap();
+    assert_eq!(res.status.code(), Some(0));
+    assert!(res.stderr.is_empty());
+    assert_eq!(
+        res.stdout,
+        format!("Merged file: {}\n", src.display()).as_bytes()
+    );
+    assert_eq!(read_file_bytes(&src), b"NEW");
+    assert_eq!(std::fs::read_dir(root).unwrap().count(), 2);
+}
+
+#[test]
 fn test_cli_merge_round_trip_and_modes() {
     let temp = tempfile::tempdir().unwrap();
     let orig_data = b"hello world merge test content bytes";
