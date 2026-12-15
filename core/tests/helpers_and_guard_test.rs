@@ -890,6 +890,492 @@ fn test_seam_cleanup_skips_inspection_for_unrelated_and_below_threshold() {
     assert_eq!(read_file_bytes(&chunk0), chunk0_bytes);
 }
 
+#[cfg(any(unix, windows))]
+mod a1_06_native {
+    use super::*;
+    use chunker_core::{MIN_CHUNK_SIZE, split_file, verify_bundle};
+    use std::fs;
+    use std::io::{self, ErrorKind};
+
+    fn completed(id: &str) {
+        writeln!(io::stderr().lock(), "A1-06 completed {id}").unwrap();
+    }
+
+    fn orphans(dir: &Path) -> Result<(), ChunkerError> {
+        clean_orphan_chunks(dir, 10000)
+    }
+
+    fn refused(result: Result<(), ChunkerError>, path: &Path) {
+        let expected = format!(
+            "Cleanup refused to delete {} because it is a link or a Windows reparse point.",
+            path.display()
+        );
+        let error = result.expect_err("selected link must stop cleanup");
+        let ChunkerError::Io(inner) = &error else {
+            panic!("expected I/O refusal, got {error:?}");
+        };
+        assert_eq!(inner.kind(), ErrorKind::InvalidData);
+        assert_eq!(inner.to_string(), expected);
+        assert_eq!(error.to_string(), format!("I/O error: {expected}"));
+    }
+
+    fn names(dir: &Path, expected: &[&str]) {
+        let mut actual: Vec<_> = fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        actual.sort();
+        let mut expected = expected.to_vec();
+        expected.sort();
+        assert_eq!(actual, expected);
+    }
+
+    fn destination(path: &Path) -> PathBuf {
+        let meta = fs::symlink_metadata(path).unwrap();
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            assert_ne!(meta.file_attributes() & 0x400, 0);
+        }
+        #[cfg(unix)]
+        assert!(meta.is_symlink());
+        fs::read_link(path).unwrap()
+    }
+
+    fn symlink(id: &str, target: &Path, path: &Path, directory: bool) -> bool {
+        #[cfg(unix)]
+        {
+            let _ = (id, directory);
+            std::os::unix::fs::symlink(target, path).unwrap();
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::{symlink_dir, symlink_file};
+            let result = if directory {
+                symlink_dir(target, path)
+            } else {
+                symlink_file(target, path)
+            };
+            if let Err(error) = result {
+                let reason = match error.raw_os_error() {
+                    Some(1314) => "os-error-1314",
+                    _ if error.kind() == ErrorKind::Unsupported => "unsupported",
+                    _ => panic!("creating {}: {error}", path.display()),
+                };
+                writeln!(io::stderr().lock(), "A1-06 skipped {id} {reason}").unwrap();
+                return false;
+            }
+        }
+        true
+    }
+
+    // Mandatory even on Windows hosts without symbolic-link privileges.
+    fn directory_redirect(target: &Path, path: &Path) {
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(target, path).unwrap();
+        #[cfg(windows)]
+        {
+            let output = std::process::Command::new("cmd")
+                .args(["/D", "/C", "mklink", "/J"])
+                .arg(path)
+                .arg(target)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+        }
+    }
+
+    fn check_folder(target: &Path) {
+        names(target, &["sentinel"]);
+        assert_eq!(read_file_bytes(&target.join("sentinel")), b"outside");
+    }
+
+    #[derive(Clone, Copy)]
+    enum Link {
+        File,
+        Directory,
+        SelfLoop,
+        #[cfg(windows)]
+        Junction,
+    }
+
+    fn link_case(
+        id: &str,
+        cleanup: fn(&Path) -> Result<(), ChunkerError>,
+        name: &str,
+        kind: Link,
+        broken: bool,
+    ) {
+        let temp = tempdir().unwrap();
+        let dir = temp.path().join("bundle");
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join("neighbor"), b"keep").unwrap();
+        let path = dir.join(name);
+        let target = temp.path().join("outside");
+        if !broken {
+            match kind {
+                Link::File => fs::write(&target, b"original").unwrap(),
+                Link::SelfLoop => {}
+                _ => {
+                    fs::create_dir(&target).unwrap();
+                    fs::write(target.join("sentinel"), b"outside").unwrap();
+                }
+            }
+        }
+        let created = match kind {
+            Link::File => symlink(id, &target, &path, false),
+            Link::Directory => symlink(id, &target, &path, true),
+            Link::SelfLoop => symlink(id, &path, &path, false),
+            #[cfg(windows)]
+            Link::Junction => {
+                directory_redirect(&target, &path);
+                true
+            }
+        };
+        if !created {
+            return;
+        }
+        let stored = destination(&path);
+        let check = || {
+            names(&dir, &[name, "neighbor"]);
+            assert_eq!(destination(&path), stored);
+            assert_eq!(read_file_bytes(&dir.join("neighbor")), b"keep");
+            if broken {
+                assert_eq!(
+                    fs::symlink_metadata(&target).unwrap_err().kind(),
+                    ErrorKind::NotFound
+                );
+            } else {
+                match kind {
+                    Link::SelfLoop => assert_eq!(stored, path),
+                    Link::File => assert_eq!(read_file_bytes(&target), b"original"),
+                    _ => check_folder(&target),
+                }
+            }
+        };
+        check();
+        refused(cleanup(&dir), &path);
+        check();
+        completed(id);
+    }
+
+    macro_rules! refusal_cases {
+        ($($id:ident: $cleanup:ident, $name:literal, $kind:ident, $broken:literal;)+) => {$(
+            #[test]
+            fn $id() {
+                link_case(stringify!($id), $cleanup, $name, Link::$kind, $broken);
+            }
+        )+};
+    }
+
+    refusal_cases! {
+        temp_chunk_live: clean_stale_tmp_files, "part-10000.chk.tmp", File, false;
+        temp_chunk_broken: clean_stale_tmp_files, "part-10000.chk.tmp", File, true;
+        temp_manifest_live: clean_stale_tmp_files, "manifest.json.tmp", File, false;
+        temp_manifest_broken: clean_stale_tmp_files, "manifest.json.tmp", File, true;
+        orphan_live: orphans, "part-10000.chk", File, false;
+        orphan_broken: orphans, "part-10000.chk", File, true;
+        temp_dir_live: clean_stale_tmp_files, "part-0000.chk.tmp", Directory, false;
+        temp_dir_broken: clean_stale_tmp_files, "part-0000.chk.tmp", Directory, true;
+        orphan_dir_live: orphans, "part-10000.chk", Directory, false;
+        orphan_dir_broken: orphans, "part-10000.chk", Directory, true;
+        temp_loop: clean_stale_tmp_files, "manifest.json.tmp", SelfLoop, false;
+        orphan_loop: orphans, "part-10000.chk", SelfLoop, false;
+    }
+
+    #[cfg(windows)]
+    refusal_cases! {
+        temp_junction_live: clean_stale_tmp_files, "manifest.json.tmp", Junction, false;
+        temp_junction_broken: clean_stale_tmp_files, "manifest.json.tmp", Junction, true;
+        orphan_junction_live: orphans, "part-10000.chk", Junction, false;
+        orphan_junction_broken: orphans, "part-10000.chk", Junction, true;
+    }
+
+    #[test]
+    fn linked_parent() {
+        for (cleanup, name) in [
+            (clean_stale_tmp_files as fn(&Path) -> _, "manifest.json.tmp"),
+            (orphans, "part-10000.chk"),
+        ] {
+            let temp = tempdir().unwrap();
+            let dir = temp.path().join("real");
+            let alias = temp.path().join("alias");
+            let target = temp.path().join("target");
+            fs::create_dir(&dir).unwrap();
+            fs::create_dir(&target).unwrap();
+            fs::write(target.join("sentinel"), b"outside").unwrap();
+            fs::write(dir.join("neighbor"), b"keep").unwrap();
+            directory_redirect(&dir, &alias);
+            let parent = destination(&alias);
+            let path = dir.join(name);
+            directory_redirect(&target, &path);
+            let stored = destination(&path);
+            let check = || {
+                assert_eq!(destination(&alias), parent);
+                names(&dir, &[name, "neighbor"]);
+                assert_eq!(destination(&path), stored);
+                assert_eq!(read_file_bytes(&dir.join("neighbor")), b"keep");
+                check_folder(&target);
+            };
+            check();
+            refused(cleanup(&alias), &alias.join(name));
+            check();
+        }
+        completed("linked_parent");
+    }
+
+    #[test]
+    fn unselected_links() {
+        let temp = tempdir().unwrap();
+        let dir = temp.path().join("bundle");
+        fs::create_dir(&dir).unwrap();
+        let target = temp.path().join("outside");
+        fs::write(&target, b"original").unwrap();
+        let lookalikes = [
+            "part-9999.chk",
+            "part-010000.chk",
+            "PART-10001.CHK",
+            "part-9.chk.tmp",
+            "part-00009.chk.tmp",
+            "MANIFEST.JSON.TMP",
+            "part-10002.chk.tmp.tmp",
+            "part-18446744073709551616.chk",
+        ];
+        let mut stored = Vec::new();
+        for name in lookalikes {
+            let path = dir.join(name);
+            if !symlink("unselected_links", &target, &path, false) {
+                return;
+            }
+            stored.push(destination(&path));
+        }
+        let check = || {
+            names(&dir, &lookalikes);
+            for (name, to) in lookalikes.iter().zip(&stored) {
+                assert_eq!(&destination(&dir.join(name)), to);
+            }
+            assert_eq!(read_file_bytes(&target), b"original");
+        };
+        check();
+        clean_stale_tmp_files(&dir).unwrap();
+        check();
+        orphans(&dir).unwrap();
+        check();
+        completed("unselected_links");
+    }
+
+    #[test]
+    fn ordinary_and_hard_links() {
+        for (cleanup, file, hard, folder) in [
+            (
+                clean_stale_tmp_files as fn(&Path) -> _,
+                "manifest.json.tmp",
+                "part-10000.chk.tmp",
+                "part-0000.chk.tmp",
+            ),
+            (
+                orphans,
+                "part-10000.chk",
+                "part-10001.chk",
+                "part-10002.chk",
+            ),
+        ] {
+            let temp = tempdir().unwrap();
+            let dir = temp.path();
+            fs::write(dir.join(file), b"remove").unwrap();
+            fs::write(dir.join("other"), b"retained").unwrap();
+            fs::hard_link(dir.join("other"), dir.join(hard)).unwrap();
+            fs::create_dir(dir.join(folder)).unwrap();
+            fs::write(dir.join(folder).join("sentinel"), b"outside").unwrap();
+            names(dir, &[file, hard, "other", folder]);
+            assert_eq!(read_file_bytes(&dir.join(hard)), b"retained");
+            check_folder(&dir.join(folder));
+            cleanup(dir).unwrap();
+            names(dir, &["other", folder]);
+            assert_eq!(read_file_bytes(&dir.join("other")), b"retained");
+            check_folder(&dir.join(folder));
+        }
+        completed("ordinary_and_hard_links");
+    }
+
+    #[test]
+    fn split_unused_temp() {
+        let temp = tempdir().unwrap();
+        let source = temp.path().join("tiny");
+        let dir = temp.path().join("tiny.chunks");
+        let outside = temp.path().join("outside");
+        fs::write(&source, b"tiny input").unwrap();
+        fs::create_dir(&dir).unwrap();
+        fs::create_dir(&outside).unwrap();
+        fs::write(outside.join("sentinel"), b"outside").unwrap();
+        let unused = dir.join("part-10000.chk.tmp");
+        directory_redirect(&outside, &unused);
+        let stored = destination(&unused);
+        let check = || {
+            assert_eq!(destination(&unused), stored);
+            check_folder(&outside);
+            assert_eq!(read_file_bytes(&source), b"tiny input");
+        };
+        check();
+        let split = split_file(&source, temp.path(), MIN_CHUNK_SIZE, None, |_| {}).unwrap();
+        assert_eq!(split.bundle_path, dir);
+        verify_bundle(&dir, None, |_| {}).unwrap();
+        check();
+        let manifest = read_file_bytes(&dir.join("manifest.json"));
+        refused(clean_stale_tmp_files(&dir), &unused);
+        check();
+        names(
+            &dir,
+            &["manifest.json", "part-0000.chk", "part-10000.chk.tmp"],
+        );
+        assert_eq!(read_file_bytes(&dir.join("part-0000.chk")), b"tiny input");
+        assert_eq!(read_file_bytes(&dir.join("manifest.json")), manifest);
+        completed("split_unused_temp");
+    }
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn cleanup_nonmatches_never_reach_inspection() {
+    use std::ffi::OsString;
+    #[cfg(unix)]
+    let invalid = {
+        use std::os::unix::ffi::OsStringExt;
+        OsString::from_vec(vec![0xff])
+    };
+    #[cfg(windows)]
+    let invalid = {
+        use std::os::windows::ffi::OsStringExt;
+        OsString::from_wide(&[0xd800])
+    };
+    let temp = tempdir().unwrap();
+    for stale in [true, false] {
+        let mut paths = vec![
+            "PART-0009.CHK",
+            "part-0010.CHK",
+            "PART-0009.CHK.TMP",
+            "MANIFEST.JSON.TMP",
+            "part-18446744073709551616.chk",
+            "part-18446744073709551616.chk.tmp",
+            "part-0009.chk.tmp.tmp",
+            "manifest.json.tmp.tmp",
+            "part-0009.chk.chk",
+            "part-9.chk",
+            "part-00009.chk",
+            "part-9.chk.tmp",
+            "part-00009.chk.tmp",
+            "part-0008.chk",
+        ]
+        .into_iter()
+        .map(|name| Ok(temp.path().join(name)))
+        .collect::<Vec<_>>();
+        let mut name = OsString::from("part-0009");
+        name.push(&invalid);
+        name.push(if stale { ".chk.tmp" } else { ".chk" });
+        assert!(name.to_str().is_none());
+        paths.push(Ok(temp.path().join(name)));
+        let pulls = Rc::new(Cell::new(0));
+        let limit = paths.len() + 1;
+        let entries = BoundedEntryIter::new(paths, pulls.clone(), limit);
+        let never = |path: &Path| panic!("unexpected inspection: {path:?}");
+        if stale {
+            clean_stale_tmp_files_with_entries_unstable(entries, never).unwrap();
+        } else {
+            clean_orphan_chunks_with_entries_unstable(entries, 9, never).unwrap();
+        }
+        assert_eq!(pulls.get(), limit);
+    }
+}
+
+fn assert_cleanup_io(error: ChunkerError, expected: std::io::Error) {
+    let ChunkerError::Io(inner) = &error else {
+        panic!("expected I/O error, got {error:?}");
+    };
+    assert_eq!(inner.kind(), expected.kind());
+    assert_eq!(inner.raw_os_error(), expected.raw_os_error());
+    assert_eq!(inner.to_string(), expected.to_string());
+    assert_eq!(error.to_string(), format!("I/O error: {expected}"));
+}
+
+#[test]
+fn cleanup_iteration_not_found_stops_before_inspection() {
+    let temp = tempdir().unwrap();
+    let later = temp.path().join("part-0001.chk");
+    std::fs::write(&later, b"later").unwrap();
+    let pulls = Rc::new(Cell::new(0));
+    let missing = || std::io::Error::new(std::io::ErrorKind::NotFound, "listing failed");
+    let entries = BoundedEntryIter::new(vec![Err(missing()), Ok(later.clone())], pulls.clone(), 1);
+    let error = clean_orphan_chunks_with_entries_unstable(entries, 1, |_| {
+        panic!("iteration error must stop before inspection")
+    })
+    .unwrap_err();
+    assert_cleanup_io(error, missing());
+    assert_eq!(pulls.get(), 1);
+    assert_eq!(read_file_bytes(&later), b"later");
+}
+
+#[test]
+fn cleanup_removal_not_found_continues() {
+    let temp = tempdir().unwrap();
+    let missing = temp.path().join("part-0001.chk");
+    let later = temp.path().join("part-0002.chk");
+    std::fs::write(&later, b"remove").unwrap();
+    let pulls = Rc::new(Cell::new(0));
+    let entries = BoundedEntryIter::new(
+        vec![Ok(missing.clone()), Ok(later.clone())],
+        pulls.clone(),
+        3,
+    );
+    let mut inspected = Vec::new();
+    clean_orphan_chunks_with_entries_unstable(entries, 1, |path| {
+        assert!(inspected.len() < 2, "extra inspection");
+        inspected.push(path.to_owned());
+        Ok(true)
+    })
+    .unwrap();
+    assert_eq!(pulls.get(), 3);
+    assert_eq!(inspected, [missing, later.clone()]);
+    assert_eq!(
+        std::fs::symlink_metadata(later).unwrap_err().kind(),
+        std::io::ErrorKind::NotFound
+    );
+}
+
+#[test]
+fn cleanup_real_removal_error_stops_immediately() {
+    use std::fs;
+    let temp = tempdir().unwrap();
+    let control = temp.path().join("control");
+    let folder = temp.path().join("part-0001.chk");
+    for path in [&control, &folder] {
+        fs::create_dir(path).unwrap();
+        fs::write(path.join("child"), b"keep").unwrap();
+    }
+    let expected = fs::remove_file(control).unwrap_err();
+    assert_ne!(expected.kind(), std::io::ErrorKind::NotFound);
+    let later = temp.path().join("part-0002.chk");
+    fs::write(&later, b"later").unwrap();
+    let pulls = Rc::new(Cell::new(0));
+    let entries = BoundedEntryIter::new(
+        vec![Ok(folder.clone()), Ok(later.clone())],
+        pulls.clone(),
+        1,
+    );
+    let mut inspections = 0;
+    let error = clean_orphan_chunks_with_entries_unstable(entries, 1, |path| {
+        inspections += 1;
+        assert_eq!(inspections, 1);
+        assert_eq!(path, folder);
+        Ok(true)
+    })
+    .unwrap_err();
+    assert_cleanup_io(error, expected);
+    assert_eq!(pulls.get(), 1);
+    assert_eq!(inspections, 1);
+    assert_eq!(read_file_bytes(&folder.join("child")), b"keep");
+    assert_eq!(read_file_bytes(&later), b"later");
+}
+
 #[test]
 fn test_check_free_space() {
     let dir = tempdir().unwrap();
