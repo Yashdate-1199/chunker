@@ -230,6 +230,154 @@ fn test_cli_missing_input_split() {
     assert_eq!(String::from_utf8_lossy(&output.stderr), expected_err);
 }
 
+mod merge_output {
+    use super::*;
+    use std::fs;
+
+    fn fixture() -> tempfile::TempDir {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        fs::write(root.join("data.bin"), b"NEW").unwrap();
+        let split = chunker_bin()
+            .current_dir(root)
+            .args(["split", "data.bin", "--output", "bundles"])
+            .output()
+            .unwrap();
+        assert_eq!(split.status.code(), Some(0), "{split:?}");
+        assert!(split.stderr.is_empty());
+        assert_eq!(
+            split.stdout,
+            format!(
+                "Created bundle: {}\n",
+                Path::new("bundles").join("data.bin.chunks").display()
+            )
+            .as_bytes()
+        );
+        fs::write(root.join("data.bin"), b"KEEP").unwrap();
+        fs::write(root.join("neighbor"), b"SAFE").unwrap();
+        temp
+    }
+
+    fn check(root: &Path, args: &[&str], force: bool, exit: i32, stdout: &str, stderr: &str) {
+        let mut cmd = chunker_bin();
+        cmd.current_dir(root)
+            .args(["merge", "bundles/data.bin.chunks"])
+            .args(args);
+        if force {
+            cmd.arg("--force");
+        }
+        let res = cmd.output().unwrap();
+        assert_eq!(res.status.code(), Some(exit), "{res:?}");
+        assert_eq!(res.stdout, stdout.as_bytes());
+        assert_eq!(res.stderr, stderr.as_bytes());
+        assert_eq!(read_file_bytes(&root.join("neighbor")), b"SAFE");
+        assert_eq!(
+            read_file_bytes(&root.join("bundles/data.bin.chunks/part-0000.chk")),
+            b"NEW"
+        );
+        assert!(!root.join("data.bin.tmp").try_exists().unwrap());
+        assert!(!root.join("missing").try_exists().unwrap());
+        assert_eq!(fs::read_dir(root).unwrap().count(), 3);
+    }
+
+    #[test]
+    fn empty_parser_error() {
+        let temp = fixture();
+        for args in [&["--output", ""][..], &["--output="]] {
+            for force in [false, true] {
+                check(
+                    temp.path(),
+                    args,
+                    force,
+                    2,
+                    "",
+                    "error: a value is required for '--output <OUTPUT>' but none was supplied\n\nFor more information, try '--help'.\n",
+                );
+                assert_eq!(read_file_bytes(&temp.path().join("data.bin")), b"KEEP");
+            }
+        }
+    }
+
+    #[test]
+    fn folder_and_parent_errors() {
+        let temp = fixture();
+        for force in [false, true] {
+            for (raw, text) in [
+                ("missing/", "Output directory does not exist: missing/"),
+                (
+                    "missing/new",
+                    "Output parent directory does not exist: missing",
+                ),
+                ("data.bin/.", "Output path is not a directory: data.bin/."),
+            ] {
+                check(
+                    temp.path(),
+                    &["--output", raw],
+                    force,
+                    1,
+                    "",
+                    &format!("error: I/O error: {text}\n"),
+                );
+                assert_eq!(read_file_bytes(&temp.path().join("data.bin")), b"KEEP");
+            }
+        }
+    }
+
+    #[test]
+    fn missing_dotdot_native_selection() {
+        for force in [false, true] {
+            let temp = fixture();
+            let root = temp.path();
+            let raw = "missing/..";
+            assert!(!root.join("missing").try_exists().unwrap());
+            let args = ["--output", raw];
+            #[cfg(windows)]
+            {
+                assert!(fs::metadata(root.join(raw)).unwrap().is_dir());
+                if force {
+                    check(
+                        root,
+                        &args,
+                        true,
+                        0,
+                        "Merged file: missing/..\\data.bin\n",
+                        "",
+                    );
+                } else {
+                    check(
+                        root,
+                        &args,
+                        false,
+                        1,
+                        "",
+                        "error: Destination already exists: missing/..\\data.bin. Use --force to overwrite.\n",
+                    );
+                }
+            }
+            #[cfg(unix)]
+            {
+                assert_eq!(
+                    fs::metadata(root.join(raw)).unwrap_err().kind(),
+                    std::io::ErrorKind::NotFound
+                );
+                check(
+                    root,
+                    &args,
+                    force,
+                    1,
+                    "",
+                    "error: I/O error: Output directory does not exist: missing/..\n",
+                );
+            }
+            if cfg!(windows) && force {
+                assert_eq!(read_file_bytes(&root.join("data.bin")), b"NEW");
+            } else {
+                assert_eq!(read_file_bytes(&root.join("data.bin")), b"KEEP");
+            }
+        }
+    }
+}
+
 #[test]
 fn merge_final_folder_is_not_overwrite_consent() {
     use std::fs;

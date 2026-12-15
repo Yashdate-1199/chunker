@@ -296,6 +296,42 @@ mod tests {
         assert_eq!(serialized_durability["path"], "resolved/durability.bin");
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn merge_selection_withholds_ineligible_windows_retry_paths() {
+        // Simulate collisions: never probe a device, volume or network share.
+        for original in [
+            "//?/GLOBALROOT/Device/file",
+            r"\\?\UNC/\share\file",
+            r"\\?\GLOBALROOT\Device\file",
+            r"\\?\Volume{01234567-89ab-cdef-0123-456789abcdeG}\file",
+            r"C:\out\file.",
+        ] {
+            let error = GuiError::from_merge_selection(ChunkerError::DestinationAlreadyExists(
+                original.into(),
+            ));
+            assert_eq!(error.code, "DestinationAlreadyExists");
+            assert_eq!(error.message, format!("File already exists: {original}"));
+            assert_eq!(error.path, None, "{original}");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn merge_selection_keeps_exact_windows_volume_and_share_filenames() {
+        for original in [
+            r"\\?\vOlUmE{01234567-89aB-cDeF-0123-456789abcdef}\my  report.bin",
+            r"\\?\uNc\Server\Share\my  report.bin",
+        ] {
+            let error = GuiError::from_merge_selection(ChunkerError::DestinationAlreadyExists(
+                original.into(),
+            ));
+            assert_eq!(error.code, "DestinationAlreadyExists");
+            assert_eq!(error.message, format!("File already exists: {original}"));
+            assert_eq!(error.path.as_deref(), Some(original));
+        }
+    }
+
     #[test]
     fn non_utf8_paths_omit_path_and_keep_display_message() {
         #[cfg(windows)]
