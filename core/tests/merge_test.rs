@@ -1369,7 +1369,7 @@ mod explicit_output {
     }
 
     #[test]
-    fn native_file_and_confirmed_retry() {
+    fn non_text_filename_preserves_native_spelling_without_confirmation() {
         #[cfg(windows)]
         let name = {
             use std::os::windows::ffi::OsStringExt;
@@ -1381,13 +1381,52 @@ mod explicit_output {
             std::ffi::OsString::from_vec(vec![0xff, b'\\'])
         };
         let temp = common::make_temp_dir();
+        let path = temp.path().join(&name);
+        assert!(path.to_str().is_none());
+        assert_eq!(chunker_core::merge::merge_confirmation_path(&path), None);
+
+        #[cfg(target_os = "macos")]
+        {
+            // APFS can reject invalid UTF-8. Probe separately so Merge must still
+            // succeed at a fresh path on filesystems that accept this name.
+            let probe = temp.path().join("probe");
+            fs::create_dir(&probe).unwrap();
+            match File::create_new(probe.join(&name)) {
+                Ok(_) => {}
+                Err(err) if err.raw_os_error() == Some(92) => {
+                    write_stderr_marker(
+                        "non-text filename: macOS create-new probe rejected 0xff (OS error 92); skipped only the Merge write",
+                    );
+                    return;
+                }
+                Err(err) => panic!("unexpected non-text filename probe error: {err}"),
+            }
+        }
+
         let bundle = create_bundle_on_disk(temp.path(), "data.bin", b"NEW", BUFFER_SIZE as u64);
-        let path = temp.path().join(name);
         let result = merge_bundle(&bundle, Some(&path), false, None, |_| {}).unwrap();
         assert_eq!(result.as_os_str(), path.as_os_str());
         assert_eq!(read_fixture(&path), b"NEW");
-        assert_eq!(chunker_core::merge::merge_confirmation_path(&path), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_trailing_backslash_is_part_of_the_filename() {
+        let temp = common::make_temp_dir();
+        let bundle = create_bundle_on_disk(temp.path(), "data.bin", b"NEW", BUFFER_SIZE as u64);
+        let path = temp.path().join("file\\");
+        let result = merge_bundle(&bundle, Some(&path), false, None, |_| {}).unwrap();
+        assert_eq!(result.as_os_str(), path.as_os_str());
+        assert_eq!(read_fixture(&path), b"NEW");
+        assert!(!temp.path().join("file").try_exists().unwrap());
+    }
+
+    #[test]
+    fn confirmed_retry_replaces_existing_file() {
+        let temp = common::make_temp_dir();
+        let bundle = create_bundle_on_disk(temp.path(), "data.bin", b"NEW", BUFFER_SIZE as u64);
         let local = temp.path().join("retry.bin");
+        assert!(local.is_absolute());
         fs::write(&local, b"KEEP").unwrap();
         let prepared = chunker_core::merge::merge_confirmation_path(&local).unwrap();
         assert_eq!(prepared, local.to_str().unwrap());
