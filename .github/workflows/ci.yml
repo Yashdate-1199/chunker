@@ -58,3 +58,72 @@ jobs:
 
       - name: Run workspace tests
         run: cargo test --workspace --locked
+
+      - name: Check A1-06 native link coverage
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          python=python3
+          if [[ "$RUNNER_OS" == Windows ]]; then python=python; fi
+          "$python" - <<'PY'
+          import os, re, subprocess, sys
+
+          system = os.environ["RUNNER_OS"]
+          symlinks = {
+              "temp_chunk_live", "temp_chunk_broken", "temp_manifest_live", "temp_manifest_broken",
+              "orphan_live", "orphan_broken", "temp_dir_live", "temp_dir_broken",
+              "orphan_dir_live", "orphan_dir_broken", "temp_loop", "orphan_loop", "unselected_links",
+          }
+          expected = symlinks | {
+              "linked_parent", "ordinary_and_hard_links", "split_unused_temp", "a1_06_native_ordered_refusal",
+          }
+          if system == "Windows":
+              expected.update({"temp_junction_live", "temp_junction_broken",
+                               "orphan_junction_live", "orphan_junction_broken"})
+
+          run = subprocess.run([
+              "cargo", "test", "--locked", "-p", "chunker-core", "--lib", "--test", "helpers_and_guard_test",
+              "--", "a1_06_native", "--nocapture", "--test-threads=1", "--color=never",
+          ], capture_output=True, encoding="utf-8", errors="replace")
+          print(run.stdout, end="")
+          print(run.stderr, file=sys.stderr, end="")
+
+          # A passing Rust test alone doesn't prove the filesystem checks ran.
+          tests = re.findall(r"^test (\S+) \.\.\. (.+)$", run.stdout, re.M)
+          passed = [name.split("::")[-1] for name, result in tests if result == "ok"]
+          errors = []
+          if len(tests) != len(passed) or sorted(passed) != sorted(expected):
+              errors.append("Expected exactly one passing test per case, with none ignored.")
+          completed, skipped = set(), {}
+          for line in run.stderr.splitlines():
+              if not line.startswith("A1-06"):
+                  continue
+              record = re.fullmatch(r"A1-06 (completed|skipped) (\w+)(?: (os-error-1314|unsupported))?", line)
+              if not record:
+                  errors.append(f"Malformed record: {line}")
+                  continue
+              status, case, reason = record.groups()
+              if case not in expected or case in completed or case in skipped:
+                  errors.append(f"Unexpected or duplicate case: {case}")
+              elif status == "completed" and not reason:
+                  completed.add(case)
+              elif status == "skipped" and reason:
+                  skipped[case] = reason
+                  if system != "Windows" or case not in symlinks:
+                      errors.append(f"Mandatory case skipped: {case}")
+              else:
+                  errors.append(f"Invalid outcome: {line}")
+          missing = expected - completed - skipped.keys()
+          if missing:
+              errors.append(f"Missing records: {sorted(missing)}")
+
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
+              print(f"### A1-06 native links — {system} (Cargo exit {run.returncode})", file=summary)
+              print(f"- Completed ({len(completed)}):", ", ".join(sorted(completed)) or "none", file=summary)
+              reasons = [f"{case} ({skipped[case]})" for case in sorted(skipped)]
+              print(f"- Skipped ({len(skipped)}):", ", ".join(reasons) or "none", file=summary)
+              for error in errors:
+                  print(f"- {error}", file=summary)
+                  print(error, file=sys.stderr)
+          sys.exit(run.returncode or int(bool(errors)))
+          PY
