@@ -1096,6 +1096,352 @@ fn test_wrapper_late_overwrite_check() {
     assert!(!make_tmp_path(&dest).exists());
 }
 
+mod explicit_output {
+    use super::*;
+    use std::fs;
+
+    fn folder_error(error: ChunkerError, kind: ErrorKind, path: &Path) {
+        let message = match kind {
+            ErrorKind::NotFound => "Output directory does not exist",
+            ErrorKind::NotADirectory => "Output path is not a directory",
+            _ => panic!("unexpected fixture error: {kind:?}"),
+        };
+        assert!(
+            matches!(&error, ChunkerError::Io(e) if e.kind() == kind),
+            "{error:?}"
+        );
+        assert_eq!(
+            error.to_string(),
+            format!("I/O error: {message}: {}", path.display())
+        );
+    }
+
+    #[test]
+    fn empty_is_not_omitted() {
+        use std::process::{Command, Stdio};
+        use std::time::{Duration, Instant};
+
+        // The old empty-output path opens ".tmp" in the working directory.
+        // Only exercise it in a child whose empty cwd the parent owns.
+        const NAME: &str = "explicit_output::empty_is_not_omitted";
+        const KEY: &str = "CHUNKER_EMPTY_OUTPUT_FIXTURE";
+        let Some(dir) = std::env::var_os(KEY) else {
+            let temp = common::make_temp_dir();
+            let mut child = Command::new(std::env::current_exe().unwrap())
+                .current_dir(temp.path())
+                .env(KEY, temp.path())
+                .args(["--exact", NAME, "--skip"])
+                .arg(temp.path())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let start = Instant::now();
+            loop {
+                if let Some(status) = child.try_wait().unwrap() {
+                    let output = child.wait_with_output().unwrap();
+                    assert!(
+                        status.success(),
+                        "{}",
+                        String::from_utf8_lossy(&output.stdout)
+                    );
+                    break;
+                }
+                if start.elapsed() > Duration::from_secs(30) {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    panic!("empty-output child timed out");
+                }
+                std::thread::yield_now();
+            }
+            assert_eq!(read_fixture(&temp.path().join("complete")), b"done");
+            return;
+        };
+        assert!(std::env::args_os().any(|arg| arg == dir));
+        let root = Path::new(&dir);
+        assert_eq!(fs::canonicalize(".").unwrap(), root.canonicalize().unwrap());
+        assert_eq!(fs::read_dir(root).unwrap().count(), 0);
+        for data in [vec![42; BUFFER_SIZE + 5], vec![]] {
+            for force in [false, true] {
+                let fixture = tempfile::tempdir_in(root).unwrap();
+                let bundle =
+                    create_bundle_on_disk(fixture.path(), "data.bin", &data, BUFFER_SIZE as u64);
+                let dest = fixture.path().join("data.bin");
+                let members = snapshot_dir_entries(&bundle);
+                for occupied in [false, true] {
+                    if occupied {
+                        fs::write(".tmp", b"KEEP").unwrap();
+                    }
+                    let before = snapshot_dir_entries(root);
+                    let mut events = 0;
+                    let err =
+                        merge_bundle(&bundle, Some(Path::new("")), force, None, |_| events += 1)
+                            .unwrap_err();
+                    assert_eq!(events, 0, "{err:?}");
+                    assert!(matches!(err, ChunkerError::InvalidArgument(_)), "{err:?}");
+                    assert_eq!(
+                        err.to_string(),
+                        "Invalid argument: Merge output path cannot be empty. Omit the output argument to use the default destination."
+                    );
+                    assert_eq!(snapshot_dir_entries(root), before);
+                    assert!(!dest.exists() && !make_tmp_path(&dest).exists());
+
+                    let result = merge_bundle(&bundle, None, force, None, |_| events += 1).unwrap();
+                    assert_eq!(result.as_os_str(), dest.as_os_str());
+                    assert_eq!(events, if data.is_empty() { 0 } else { 2 });
+                    assert_eq!(read_fixture(&dest), data);
+                    assert_eq!(snapshot_dir_entries(root), before);
+                    assert_eq!(snapshot_dir_entries(&bundle), members);
+                    assert!(!make_tmp_path(&dest).exists());
+                    fs::remove_file(&dest).unwrap();
+                    if occupied {
+                        fs::remove_file(".tmp").unwrap();
+                    }
+                }
+            }
+        }
+        fs::write("complete", b"done").unwrap();
+    }
+
+    #[test]
+    fn earlier_errors_win() {
+        let temp = common::make_temp_dir();
+        let missing = temp.path().join("missing");
+        let bundle = create_bundle_on_disk(temp.path(), "data.bin", b"NEW", BUFFER_SIZE as u64);
+        let mut bad = make_manifest("data.bin", b"NEW", BUFFER_SIZE as u64).0;
+        bad.version = 99;
+        fs::write(
+            bundle.join("manifest.json"),
+            serde_json::to_vec(&bad).unwrap(),
+        )
+        .unwrap();
+        for force in [false, true] {
+            let check = |input: &Path, token| {
+                merge_bundle(input, Some(Path::new("")), force, token, |_| {
+                    panic!("progress")
+                })
+                .unwrap_err()
+            };
+            let token = Arc::new(AtomicBool::new(true));
+            let err = check(&missing, Some(&token));
+            assert!(matches!(err, ChunkerError::Cancelled));
+            assert_eq!(err.to_string(), "Operation cancelled by user");
+            let err = check(&missing, None);
+            let native = File::open(missing.join("manifest.json")).unwrap_err();
+            assert!(
+                matches!(&err, ChunkerError::Io(e) if e.kind() == ErrorKind::NotFound && e.raw_os_error() == native.raw_os_error())
+            );
+            assert_eq!(err.to_string(), format!("I/O error: {native}"));
+            let err = check(&bundle, None);
+            assert!(matches!(err, ChunkerError::InvalidManifest(_)));
+            assert_eq!(
+                err.to_string(),
+                "Invalid manifest: Unsupported version or hash algorithm"
+            );
+        }
+    }
+
+    #[test]
+    fn required_folders() {
+        let temp = common::make_temp_dir();
+        let root = temp.path();
+        let bundle = create_bundle_on_disk(root, "data.bin", b"NEW", BUFFER_SIZE as u64);
+        fs::write(root.join("file"), b"KEEP").unwrap();
+        fs::create_dir(root.join("out")).unwrap();
+        let before = snapshot_dir_entries(root);
+        for force in [false, true] {
+            for spelling in ["missing/", "missing/.", "file/", "file/."] {
+                let path = root.join(spelling);
+                let kind = match fs::metadata(&path) {
+                    Ok(meta) => {
+                        assert!(!meta.is_dir());
+                        ErrorKind::NotADirectory
+                    }
+                    Err(e) => e.kind(),
+                };
+                let err = merge_bundle(&bundle, Some(&path), force, None, |_| panic!("progress"))
+                    .unwrap_err();
+                folder_error(err, kind, &path);
+                assert_eq!(snapshot_dir_entries(root), before);
+            }
+            for spelling in ["out/", "out/.", "out/.."] {
+                let path = root.join(spelling);
+                let expected = path.join("data.bin");
+                let mut events = 0;
+                let result =
+                    merge_bundle(&bundle, Some(&path), force, None, |_| events += 1).unwrap();
+                assert_eq!(result.as_os_str(), expected.as_os_str());
+                assert_eq!(events, 1);
+                assert_eq!(read_fixture(&expected), b"NEW");
+                assert!(!make_tmp_path(&expected).exists());
+                fs::remove_file(expected).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn required_folder_links() {
+        let temp = common::make_temp_dir();
+        let root = temp.path();
+        if !probe_symlink_kind_1314(root, "required_folder_links", create_dir_symlink, true) {
+            return;
+        }
+        let bundle = create_bundle_on_disk(root, "data.bin", b"NEW", BUFFER_SIZE as u64);
+        let target = root.join("target");
+        fs::create_dir(&target).unwrap();
+        create_dir_symlink(&target, &root.join("link")).unwrap();
+        let cycle = root.join("cycle");
+        create_dir_symlink(&cycle, &cycle).unwrap();
+        let folder = root.join("link/.");
+        let loop_path = cycle.join(".");
+        let native = fs::metadata(&loop_path).unwrap_err();
+        assert!(!matches!(
+            native.kind(),
+            ErrorKind::NotFound | ErrorKind::NotADirectory
+        ));
+        for force in [false, true] {
+            let err = merge_bundle(&bundle, Some(&loop_path), force, None, |_| {
+                panic!("progress")
+            })
+            .unwrap_err();
+            assert!(
+                matches!(&err, ChunkerError::Io(e) if e.kind() == native.kind() && e.raw_os_error() == native.raw_os_error())
+            );
+            assert_eq!(err.to_string(), format!("I/O error: {native}"));
+            let result = merge_bundle(&bundle, Some(&folder), force, None, |_| {}).unwrap();
+            assert_eq!(result.as_os_str(), folder.join("data.bin").as_os_str());
+            assert_eq!(read_fixture(&target.join("data.bin")), b"NEW");
+            assert_eq!(fs::read_link(root.join("link")).unwrap(), target);
+            assert_eq!(fs::read_dir(&target).unwrap().count(), 1);
+        }
+    }
+
+    #[test]
+    fn missing_dotdot_native_selection() {
+        let cwd = std::env::current_dir().unwrap();
+        for force in [false, true] {
+            let temp = tempfile::tempdir_in(&cwd).unwrap();
+            let root = temp.path();
+            let bundle = create_bundle_on_disk(root, "data.bin", b"NEW", BUFFER_SIZE as u64);
+            let members = snapshot_dir_entries(&bundle);
+            let dest = root.join("data.bin");
+            fs::write(&dest, b"KEEP").unwrap();
+            fs::write(root.join("neighbor"), b"SAFE").unwrap();
+            let output = root.strip_prefix(&cwd).unwrap().join("missing/..");
+            assert!(!root.join("missing").try_exists().unwrap());
+            #[cfg(windows)]
+            assert!(fs::metadata(&output).unwrap().is_dir());
+            #[cfg(unix)]
+            assert_eq!(
+                fs::metadata(&output).unwrap_err().kind(),
+                ErrorKind::NotFound
+            );
+            let mut progress = vec![];
+            let result = merge_bundle(&bundle, Some(&output), force, None, |e| {
+                progress.push(e.bytes_processed)
+            });
+            #[cfg(windows)]
+            {
+                let expected = output.join("data.bin");
+                if force {
+                    assert_eq!(result.unwrap().as_os_str(), expected.as_os_str());
+                } else {
+                    assert!(
+                        matches!(&result, Err(ChunkerError::DestinationAlreadyExists(path)) if path.as_os_str() == expected.as_os_str())
+                    );
+                    assert_destination_already_exists(result, &expected);
+                }
+            }
+            #[cfg(unix)]
+            folder_error(result.unwrap_err(), ErrorKind::NotFound, &output);
+            if cfg!(windows) && force {
+                assert_eq!(progress, [3]);
+                assert_eq!(read_fixture(&dest), b"NEW");
+            } else {
+                assert!(progress.is_empty());
+                assert_eq!(read_fixture(&dest), b"KEEP");
+            }
+            assert_eq!(read_fixture(&root.join("neighbor")), b"SAFE");
+            assert_eq!(snapshot_dir_entries(&bundle), members);
+            assert!(!root.join("missing").try_exists().unwrap());
+            assert!(!make_tmp_path(&dest).exists());
+            assert_eq!(fs::read_dir(root).unwrap().count(), 3);
+        }
+    }
+
+    #[test]
+    fn non_text_filename_preserves_native_spelling_without_confirmation() {
+        #[cfg(windows)]
+        let name = {
+            use std::os::windows::ffi::OsStringExt;
+            std::ffi::OsString::from_wide(&[0xd800])
+        };
+        #[cfg(unix)]
+        let name = {
+            use std::os::unix::ffi::OsStringExt;
+            std::ffi::OsString::from_vec(vec![0xff, b'\\'])
+        };
+        let temp = common::make_temp_dir();
+        let path = temp.path().join(&name);
+        assert!(path.to_str().is_none());
+        assert_eq!(chunker_core::merge::merge_confirmation_path(&path), None);
+
+        #[cfg(target_os = "macos")]
+        {
+            // APFS can reject invalid UTF-8. Probe separately so Merge must still
+            // succeed at a fresh path on filesystems that accept this name.
+            let probe = temp.path().join("probe");
+            fs::create_dir(&probe).unwrap();
+            match File::create_new(probe.join(&name)) {
+                Ok(_) => {}
+                Err(err) if err.raw_os_error() == Some(92) => {
+                    write_stderr_marker(
+                        "non-text filename: macOS create-new probe rejected 0xff (OS error 92); skipped only the Merge write",
+                    );
+                    return;
+                }
+                Err(err) => panic!("unexpected non-text filename probe error: {err}"),
+            }
+        }
+
+        let bundle = create_bundle_on_disk(temp.path(), "data.bin", b"NEW", BUFFER_SIZE as u64);
+        let result = merge_bundle(&bundle, Some(&path), false, None, |_| {}).unwrap();
+        assert_eq!(result.as_os_str(), path.as_os_str());
+        assert_eq!(read_fixture(&path), b"NEW");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_trailing_backslash_is_part_of_the_filename() {
+        let temp = common::make_temp_dir();
+        let bundle = create_bundle_on_disk(temp.path(), "data.bin", b"NEW", BUFFER_SIZE as u64);
+        let path = temp.path().join("file\\");
+        let result = merge_bundle(&bundle, Some(&path), false, None, |_| {}).unwrap();
+        assert_eq!(result.as_os_str(), path.as_os_str());
+        assert_eq!(read_fixture(&path), b"NEW");
+        assert!(!temp.path().join("file").try_exists().unwrap());
+    }
+
+    #[test]
+    fn confirmed_retry_replaces_existing_file() {
+        let temp = common::make_temp_dir();
+        let bundle = create_bundle_on_disk(temp.path(), "data.bin", b"NEW", BUFFER_SIZE as u64);
+        let local = temp.path().join("retry.bin");
+        assert!(local.is_absolute());
+        fs::write(&local, b"KEEP").unwrap();
+        let prepared = chunker_core::merge::merge_confirmation_path(&local).unwrap();
+        assert_eq!(prepared, local.to_str().unwrap());
+        let result = chunker_core::merge::merge_confirmed_file(
+            &bundle,
+            Some(Path::new(&prepared)),
+            None,
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!(result.as_os_str(), local.as_os_str());
+        assert_eq!(read_fixture(&local), b"NEW");
+    }
+}
+
 mod destination {
     use super::*;
     use std::fs;

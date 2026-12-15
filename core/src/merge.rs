@@ -693,10 +693,21 @@ fn sync_output_parent_dir(_parent: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+#[derive(PartialEq, Eq)]
+enum OutputKind {
+    Empty,
+    Incomplete,
+    Folder,
+    File,
+}
+
 // Components alone lose a trailing separator or `/.`. Inspect native bytes
 // only for ASCII delimiters; the path sent to the filesystem is never rebuilt.
-fn has_final_name(path: &Path) -> bool {
+fn classify_output(path: &Path) -> OutputKind {
     let raw = path.as_os_str().as_encoded_bytes();
+    if raw.is_empty() {
+        return OutputKind::Empty;
+    }
     #[cfg(windows)]
     let verbatim = raw.starts_with(br"\\?\");
     #[cfg(windows)]
@@ -707,33 +718,131 @@ fn has_final_name(path: &Path) -> bool {
     let real_name = |part: &[u8]| !matches!(part, b"" | b"." | b"..");
     #[cfg(windows)]
     {
-        // Rust may parse a server alone as a rooted filename, or a mixed-case
-        // verbatim UNC share as a normal component. Require a name below it.
-        let network = if verbatim {
-            raw.get(4..8)
-                .filter(|marker| marker.eq_ignore_ascii_case(br"UNC\"))
-                .map(|_| &raw[8..])
-        } else if raw.len() >= 2
-            && raw[..2].iter().all(separator)
-            && !(raw.get(2) == Some(&b'.') && raw.get(3).is_some_and(separator))
+        let drive =
+            |s: &[u8]| s.first().is_some_and(u8::is_ascii_alphabetic) && s.get(1) == Some(&b':');
+        let double = raw.len() >= 2 && raw[..2].iter().all(separator);
+        // Windows can interpret mixed separators as a namespace prefix
+        // even when Rust sees an ordinary share with a server named `?`.
+        let special = double && raw.get(3).is_some_and(separator);
+        if special && raw[2] == b'?' && !verbatim {
+            return OutputKind::Incomplete;
+        }
+        let device = special && raw[2] == b'.';
+        if verbatim || device {
+            let rest = &raw[4..];
+            if rest.is_empty() {
+                return OutputKind::Incomplete;
+            }
+            if drive(rest) {
+                if rest.len() == 2 {
+                    return OutputKind::Folder;
+                }
+                // Rust versions disagree about malformed verbatim drives.
+                if verbatim && rest[2] != b'\\' {
+                    return OutputKind::Incomplete;
+                }
+            }
+        } else if drive(raw) && !real_name(&raw[2..]) {
+            return OutputKind::Folder;
+        }
+
+        // Check the marker boundary before trusting Rust's share components:
+        // a later backslash cannot repair `UNC/`, and `UNCextra` is unrelated.
+        let network = if verbatim
+            && raw
+                .get(4..7)
+                .is_some_and(|name| name.eq_ignore_ascii_case(b"UNC"))
         {
+            match raw.get(7) {
+                Some(b'\\') => Some(&raw[8..]),
+                None | Some(b'/') => return OutputKind::Incomplete,
+                _ => None,
+            }
+        } else if double && !verbatim && !device {
             Some(&raw[2..])
         } else {
             None
         };
         if let Some(tail) = network {
             let mut parts = tail.split(separator);
-            if !parts.next().is_some_and(real_name)
-                || !parts.next().is_some_and(real_name)
-                || parts.next().is_none()
-            {
-                return false;
+            if !parts.next().is_some_and(real_name) || !parts.next().is_some_and(real_name) {
+                return OutputKind::Incomplete;
+            }
+            if parts.next().is_none() {
+                return OutputKind::Folder;
             }
         }
     }
-    raw.rsplit(separator).next().is_some_and(real_name)
-        && path.file_name().is_some()
-        && path.parent().is_some()
+    if !raw.rsplit(separator).next().is_some_and(real_name) {
+        OutputKind::Folder
+    } else if path.file_name().is_none() || path.parent().is_none() {
+        OutputKind::Incomplete
+    } else {
+        OutputKind::File
+    }
+}
+
+fn incomplete_output(path: &Path) -> ChunkerError {
+    io::Error::new(
+        io::ErrorKind::InvalidInput,
+        format!(
+            "Incomplete Merge output path: {}. Specify a shared folder or an output file.",
+            path.display()
+        ),
+    )
+    .into()
+}
+
+fn select_output(
+    output: &Path,
+    filename: &str,
+    is_dir: impl FnOnce(&Path) -> io::Result<bool>,
+) -> Result<PathBuf, ChunkerError> {
+    use io::ErrorKind;
+    let folder_required = match classify_output(output) {
+        OutputKind::Empty => return Err(ChunkerError::InvalidArgument(
+            "Merge output path cannot be empty. Omit the output argument to use the default destination.".into(),
+        )),
+        OutputKind::Incomplete => return Err(incomplete_output(output)),
+        OutputKind::Folder => true,
+        OutputKind::File => false,
+    };
+    let destination = match is_dir(output) {
+        Ok(true) => output.join(filename),
+        // Like Path::is_dir, a failed optional probe must not preempt the
+        // parent, forced member or final-entry checks on a possible filename.
+        _ if !folder_required => output.to_owned(),
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            return Err(io::Error::new(
+                ErrorKind::NotFound,
+                format!("Output directory does not exist: {}", output.display()),
+            )
+            .into());
+        }
+        Err(e) if e.kind() != ErrorKind::NotADirectory => return Err(e.into()),
+        _ => {
+            return Err(io::Error::new(
+                ErrorKind::NotADirectory,
+                format!("Output path is not a directory: {}", output.display()),
+            )
+            .into());
+        }
+    };
+    if classify_output(&destination) != OutputKind::File {
+        return Err(incomplete_output(&destination));
+    }
+    Ok(destination)
+}
+
+#[cfg(windows)]
+fn volume_prefix(prefix: &[u8]) -> bool {
+    prefix.len() == 44
+        && prefix[..7].eq_ignore_ascii_case(b"Volume{")
+        && prefix[43] == b'}'
+        && prefix[7..43].iter().enumerate().all(|(i, byte)| match i {
+            8 | 13 | 18 | 23 => *byte == b'-',
+            _ => byte.is_ascii_hexdigit(),
+        })
 }
 
 #[cfg(windows)]
@@ -747,7 +856,15 @@ fn restricted_windows_file(path: &Path) -> bool {
             | Prefix::VerbatimDisk(_)
             | Prefix::UNC(..)
             | Prefix::VerbatimUNC(..) => &raw[prefix.as_os_str().len()..],
-            _ => raw,
+            // Mixed-case UNC is a generic verbatim prefix to Rust. The
+            // classifier already required a server, share and filename.
+            Prefix::Verbatim(name) => {
+                let name = name.as_encoded_bytes();
+                if !name.eq_ignore_ascii_case(b"UNC") && !volume_prefix(name) {
+                    return true;
+                }
+                raw
+            }
         },
         _ => raw,
     };
@@ -786,7 +903,7 @@ fn confirmed_path(path: Option<&Path>) -> Result<&Path, ChunkerError> {
     let path = path.filter(|p| !p.as_os_str().is_empty()).ok_or_else(|| {
         ChunkerError::InvalidArgument("Confirmed Merge requires a non-empty file path.".into())
     })?;
-    if !path.is_absolute() || !has_final_name(path) {
+    if classify_output(path) != OutputKind::File || !path.is_absolute() {
         return Err(ChunkerError::InvalidArgument(format!(
             "Confirmed Merge requires an absolute file path with a filename: {}",
             path.display()
@@ -807,17 +924,16 @@ fn consent_path_with(
     absolute: impl FnOnce(&Path) -> io::Result<PathBuf>,
 ) -> Option<String> {
     let original = path.to_str()?;
-    if path.is_absolute() {
-        confirmed_path(Some(path)).ok()?;
-        return Some(original.to_owned());
-    }
     // Windows absolute() can erase a trailing dot or turn NUL into a device.
-    if !has_final_name(path) {
+    if classify_output(path) != OutputKind::File {
         return None;
     }
     #[cfg(windows)]
     if restricted_windows_file(path) {
         return None;
+    }
+    if path.is_absolute() {
+        return Some(original.to_owned());
     }
     let full = absolute(path).ok()?;
     confirmed_path(Some(&full))
@@ -1005,8 +1121,9 @@ where
                 None => {
                     resolve_default_output_parent_with(bundle, canonicalize_bundle)?.join(filename)
                 }
-                Some(out) if out.is_dir() => out.join(filename),
-                Some(out) => out.to_owned(),
+                Some(out) => {
+                    select_output(out, filename, |p| std::fs::metadata(p).map(|m| m.is_dir()))?
+                }
             };
             (path, force)
         }
@@ -1240,6 +1357,466 @@ mod tests {
     use crate::manifest::{OriginalFileInfo, validate_manifest};
     use crate::split::split_file;
     use std::io::ErrorKind;
+
+    #[cfg(windows)]
+    mod prefixes {
+        use super::*;
+        use Expected::*;
+
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum Expected {
+            Incomplete,
+            Folder,
+            Restricted,
+            Eligible,
+        }
+
+        fn check_selection(raw: &str, expected: Expected) {
+            let mut calls = 0;
+            let result = select_output(Path::new(raw), "data.bin", |path| {
+                calls += 1;
+                assert_eq!(path.as_os_str(), raw);
+                Ok(false)
+            });
+            assert_eq!(
+                calls,
+                usize::from(expected != Incomplete),
+                "{raw}: {result:?}"
+            );
+            let (kind, message) = match expected {
+                Incomplete => (
+                    ErrorKind::InvalidInput,
+                    format!(
+                        "Incomplete Merge output path: {raw}. Specify a shared folder or an output file."
+                    ),
+                ),
+                Folder => (
+                    ErrorKind::NotADirectory,
+                    format!("Output path is not a directory: {raw}"),
+                ),
+                Restricted | Eligible => {
+                    assert_eq!(result.unwrap().as_os_str(), raw);
+                    return;
+                }
+            };
+            let error = result.unwrap_err();
+            assert!(
+                matches!(&error, ChunkerError::Io(e) if e.kind() == kind),
+                "{raw}: {error:?}"
+            );
+            assert_eq!(error.to_string(), format!("I/O error: {message}"));
+        }
+
+        fn check_confirmation(raw: &str, expected: Expected) {
+            let path = Path::new(raw);
+            let prepared = merge_confirmation_path(path);
+            let direct = confirmed_path(Some(path));
+            let message = match expected {
+                Eligible => {
+                    assert_eq!(prepared.as_deref(), Some(raw));
+                    assert_eq!(direct.unwrap().as_os_str(), raw);
+                    return;
+                }
+                Incomplete | Folder => {
+                    format!("Confirmed Merge requires an absolute file path with a filename: {raw}")
+                }
+                Restricted => format!(
+                    "Cannot confirm overwrite for a Windows device, stream, or trailing dot/space path: {raw}"
+                ),
+            };
+            assert_eq!(prepared, None, "{raw}: direct={direct:?}");
+            let error = direct.unwrap_err();
+            assert!(
+                matches!(&error, ChunkerError::InvalidArgument(text) if text == &message),
+                "{raw}: {error:?}"
+            );
+            assert_eq!(error.to_string(), format!("Invalid argument: {message}"));
+        }
+
+        #[test]
+        fn mixed_namespace() {
+            check_confirmation(r"\\?\GLOBALROOT\Device\file", Restricted);
+            check_confirmation(r"//?/GLOBALROOT/Device/file", Incomplete);
+        }
+
+        #[test]
+        fn mixed_incomplete_share() {
+            check_selection(r"\\?\UNC\server", Incomplete);
+            check_selection(r"//?/UNC/server", Incomplete);
+        }
+
+        #[test]
+        fn malformed_unc_consent() {
+            check_confirmation(r"\\?\UNC\\share\file", Incomplete);
+            check_confirmation(r"\\?\UNC/\share\file", Incomplete);
+        }
+
+        #[test]
+        fn malformed_unc_lookup() {
+            check_selection(r"\\?\UNC\server\\file", Incomplete);
+            check_selection(r"\\?\UNC/server\\file", Incomplete);
+        }
+
+        fn check(raw: &str, expected: Expected) {
+            check_selection(raw, expected);
+            check_confirmation(raw, expected);
+        }
+
+        // The table supplies separate answers for the canonical verbatim
+        // prefix and all eight device spellings. No other '?' form is valid.
+        fn check_prefixes(tail: &str, verbatim: Expected, device: Expected) {
+            for start in [r"\\", r"\/", r"/\", "//"] {
+                for end in [r"\", "/"] {
+                    let question = format!("{start}?{end}");
+                    let expected = if question == r"\\?\" {
+                        verbatim
+                    } else {
+                        Incomplete
+                    };
+                    check(&format!("{question}{tail}"), expected);
+                    check(&format!("{start}.{end}{tail}"), device);
+                }
+            }
+        }
+
+        #[test]
+        fn special_prefixes() {
+            for (tail, verbatim, device) in [
+                ("", Incomplete, Incomplete),
+                ("C:", Folder, Folder),
+                (r"C:\", Folder, Folder),
+                (r"C:\dir\file", Eligible, Restricted),
+                (r"C:\name/", Eligible, Folder),
+                (r"C:/dir\file", Incomplete, Restricted),
+                (r"pipe\name", Restricted, Restricted),
+                (r"GLOBALROOT\Device\file", Restricted, Restricted),
+                ("GLOBALROOT/Device/file", Incomplete, Restricted),
+                (r"Other\file", Restricted, Restricted),
+                (r"UNCextra\file", Restricted, Restricted),
+                (
+                    r"Volume{01234567-89ab-cdef-0123-456789abcdef}",
+                    Incomplete,
+                    Incomplete,
+                ),
+                (
+                    r"Volume{01234567-89ab-cdef-0123-456789abcdef}\",
+                    Folder,
+                    Folder,
+                ),
+                (
+                    r"Volume{01234567-89ab-cdef-0123-456789abcdef}\file",
+                    Eligible,
+                    Restricted,
+                ),
+                (r"Volume{bad}\file", Restricted, Restricted),
+            ] {
+                check_prefixes(tail, verbatim, device);
+            }
+        }
+
+        #[test]
+        fn network_markers() {
+            for marker in ["UNC", "UNc", "UnC", "Unc", "uNC", "uNc", "unC", "unc"] {
+                check_prefixes(marker, Incomplete, Incomplete);
+                for (tail, share, device) in [
+                    ("", Incomplete, Folder),
+                    ("server", Incomplete, Restricted),
+                    (r"server\", Incomplete, Folder),
+                    (r"\share\file", Incomplete, Restricted),
+                    (r".\share\file", Incomplete, Restricted),
+                    (r"..\share\file", Incomplete, Restricted),
+                    (r"server\\file", Incomplete, Restricted),
+                    (r"server\.\file", Incomplete, Restricted),
+                    (r"server\..\file", Incomplete, Restricted),
+                    (r"server\share", Folder, Restricted),
+                    (r"server\share\", Folder, Folder),
+                    (r"server\share\.", Folder, Folder),
+                    (r"server\share\..", Folder, Folder),
+                    (r"server\share\file", Eligible, Restricted),
+                    (r"server\share\file\", Folder, Folder),
+                    (r"server\share\file/", Eligible, Folder),
+                    (r"server\share/file", Folder, Restricted),
+                    ("server/share/file", Incomplete, Restricted),
+                ] {
+                    check_prefixes(&format!(r"{marker}\{tail}"), share, device);
+                    check_prefixes(&format!("{marker}/{tail}"), Incomplete, device);
+                }
+            }
+        }
+
+        #[test]
+        fn ordinary_paths_and_converted_retries() {
+            for raw in [
+                r"C:/dir/file",
+                r"C:\dir\file",
+                "//server/share/file",
+                r"\\server\share\file",
+            ] {
+                check(raw, Eligible);
+            }
+            for raw in [r"\\server\share", "//server/share/"] {
+                check(raw, Folder);
+            }
+            for raw in [r"\\server", "//server/./file", r"\\..\share\file"] {
+                check(raw, Incomplete);
+            }
+            for raw in [r"C:\file:stream", r"C:\NUL.txt", r"C:\file.", r"C:\file "] {
+                check(raw, Restricted);
+            }
+            let relative = Path::new("file");
+            for (full, expected) in [
+                ("//?/GLOBALROOT/Device/file", None),
+                (r"\\?\uNc/server\share\file", None),
+                (
+                    r"\\?\uNc\server\share\file",
+                    Some(r"\\?\uNc\server\share\file"),
+                ),
+            ] {
+                let mut calls = 0;
+                let prepared = consent_path_with(relative, |input| {
+                    calls += 1;
+                    assert_eq!(input.as_os_str(), "file");
+                    Ok(PathBuf::from(full))
+                });
+                assert_eq!(calls, 1);
+                assert_eq!(prepared.as_deref(), expected, "{full}");
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn windows_prefix_text_is_literal_on_unix() {
+        for raw in [
+            "//?/GLOBALROOT/Device/file",
+            "//?/UNC/server",
+            r"/out/\\?\UNC\server",
+            r"/out/\\.\pipe",
+        ] {
+            let path = Path::new(raw);
+            let mut calls = 0;
+            let selected = select_output(path, "data.bin", |input| {
+                calls += 1;
+                assert_eq!(input.as_os_str(), raw);
+                Ok(false)
+            });
+            assert_eq!(calls, 1);
+            assert_eq!(selected.unwrap().as_os_str(), raw);
+            assert_eq!(merge_confirmation_path(path).as_deref(), Some(raw));
+            assert_eq!(confirmed_path(Some(path)).unwrap().as_os_str(), raw);
+        }
+    }
+
+    mod selection {
+        use super::*;
+
+        fn io_error(err: ChunkerError, kind: ErrorKind, message: &str) {
+            assert!(
+                matches!(&err, ChunkerError::Io(e) if e.kind() == kind),
+                "{err:?}"
+            );
+            assert_eq!(err.to_string(), format!("I/O error: {message}"));
+        }
+
+        fn probe(raw: &str, response: io::Result<bool>) -> Result<PathBuf, ChunkerError> {
+            let mut calls = 0;
+            let result = select_output(Path::new(raw), "data.bin", |path| {
+                calls += 1;
+                assert_eq!(path.as_os_str(), raw);
+                response
+            });
+            assert_eq!(calls, 1, "{raw}: {result:?}");
+            result
+        }
+
+        fn required(raw: &str) {
+            io_error(
+                probe(raw, Err(ErrorKind::NotFound.into())).unwrap_err(),
+                ErrorKind::NotFound,
+                &format!("Output directory does not exist: {raw}"),
+            );
+            for response in [Ok(false), Err(ErrorKind::NotADirectory.into())] {
+                io_error(
+                    probe(raw, response).unwrap_err(),
+                    ErrorKind::NotADirectory,
+                    &format!("Output path is not a directory: {raw}"),
+                );
+            }
+            for kind in [ErrorKind::PermissionDenied, ErrorKind::Other] {
+                let native = io::Error::new(kind, "selection failed");
+                io_error(
+                    probe(raw, Err(native)).unwrap_err(),
+                    kind,
+                    "selection failed",
+                );
+            }
+            assert_eq!(
+                probe(raw, Ok(true)).unwrap().as_os_str(),
+                Path::new(raw).join("data.bin").as_os_str()
+            );
+        }
+
+        fn possible(raw: &str) {
+            for response in [
+                Ok(false),
+                Err(ErrorKind::NotFound.into()),
+                Err(ErrorKind::PermissionDenied.into()),
+            ] {
+                assert_eq!(probe(raw, response).unwrap().as_os_str(), raw);
+            }
+            assert_eq!(
+                probe(raw, Ok(true)).unwrap().as_os_str(),
+                Path::new(raw).join("data.bin").as_os_str()
+            );
+        }
+
+        #[test]
+        fn empty_never_probed() {
+            let err =
+                select_output(Path::new(""), "data.bin", |_| panic!("empty lookup")).unwrap_err();
+            assert!(matches!(err, ChunkerError::InvalidArgument(_)));
+            assert_eq!(
+                err.to_string(),
+                "Invalid argument: Merge output path cannot be empty. Omit the output argument to use the default destination."
+            );
+        }
+
+        #[test]
+        fn joined_output_still_needs_a_filename() {
+            // Exercise the last structural guard independently of manifest validation.
+            let output = Path::new("out/");
+            let err = select_output(output, ".", |_| Ok(true)).unwrap_err();
+            io_error(
+                err,
+                ErrorKind::InvalidInput,
+                "Incomplete Merge output path: out/.. Specify a shared folder or an output file.",
+            );
+        }
+
+        #[test]
+        fn native_spellings() {
+            for raw in ["/", ".", "..", "out/.", "out/..", "out/", "link/../"] {
+                required(raw);
+            }
+            for raw in [
+                "file",
+                "file..",
+                "...",
+                "file.",
+                " ",
+                "name ",
+                "missing/new",
+                "link/../file",
+            ] {
+                possible(raw);
+            }
+            #[cfg(unix)]
+            for raw in ["file\\", "C:", "C:.", r"\\server", "//server", r"\\?\C:\"] {
+                possible(raw);
+            }
+        }
+
+        #[cfg(windows)]
+        #[test]
+        fn incomplete_never_probed() {
+            for raw in [
+                r"\\",
+                r"//",
+                r"\\.",
+                r"\\.\",
+                r"//./",
+                r"\\?\",
+                r"\\server",
+                r"//server",
+                r"\\server\",
+                r"//server/",
+                r"\\server\.",
+                r"//server/..",
+                r"\\..\share\file",
+                r"\\\share",
+                r"\\server\\file",
+                r"\\?\UNC",
+                r"\\?\unc\",
+                r"\\?\UnC\server",
+                r"\\?\UNC\server\",
+                r"\\?\UNC\\share",
+                r"\\?\UNC\.\share\file",
+                r"\\?\unc\server\.",
+                r"\\?\UnC\server\..\file",
+                r"\\?\C:/",
+                r"\\?\C:/foo",
+                r"\\?\C:/foo\bar",
+                r"\\?\C:foo\bar",
+                r"\\?\Volume{01234567-89ab-cdef-0123-456789abcdef}",
+                r"\\.\NUL",
+                r"\\.\pipe",
+                r"\\.\C:.",
+                r"\\?\GLOBALROOT",
+            ] {
+                let err = select_output(Path::new(raw), "data.bin", |_| {
+                    panic!("unexpected lookup: {raw}")
+                })
+                .unwrap_err();
+                io_error(
+                    err,
+                    ErrorKind::InvalidInput,
+                    &format!(
+                        "Incomplete Merge output path: {raw}. Specify a shared folder or an output file."
+                    ),
+                );
+            }
+        }
+
+        #[cfg(windows)]
+        #[test]
+        fn windows_folder_roots() {
+            for raw in [
+                r"\",
+                "Z:",
+                "C:.",
+                "C:..",
+                r"C:\",
+                "C:/",
+                r"\\?\C:",
+                r"\\?\C:\",
+                r"\\.\C:",
+                r"//./C:",
+                r"\\server\share",
+                r"//server/share/",
+                r"\\?\UNC\server\share",
+                r"\\?\unc\server\share",
+                r"\\?\UnC\server\share\",
+                r"\\?\Volume{01234567-89ab-cdef-0123-456789abcdef}\",
+                r"\\?\C:\name\.",
+                r"\\.\C:\out/",
+                r"C:\file\..",
+            ] {
+                required(raw);
+            }
+        }
+
+        #[cfg(windows)]
+        #[test]
+        fn windows_ordinary_files_keep_native_policy() {
+            for raw in [
+                r"\file",
+                "/file",
+                "C:file.",
+                "C:/foo",
+                r"\\?\C:\name/",
+                r"\\server\share\file",
+                r"\\?\UnC\server\share\file",
+                r"\\?\GLOBALROOT\Device\file",
+                r"\\?\Other\file",
+                r"\\?\Volume{bad}\file",
+                r"\\.\pipe\name",
+                r"C:\file:ads",
+                "NUL.txt",
+            ] {
+                possible(raw);
+            }
+        }
+    }
 
     mod consent {
         use super::*;
@@ -1552,6 +2129,68 @@ mod tests {
                 let path = Path::new(raw);
                 assert_eq!(confirmed_path(Some(path)).unwrap().as_os_str(), raw);
                 assert_eq!(merge_confirmation_path(path).as_deref(), Some(raw));
+            }
+        }
+
+        #[cfg(windows)]
+        #[test]
+        fn confirmation_prefixes() {
+            for raw in [
+                r"\\?\Volume{01234567-89ab-cdef-0123-456789abcdef}\file",
+                r"\\?\voLuME{ABCDEF01-2345-6789-aBcD-EF0123456789}\dir\file.",
+                r"\\?\UnC\server\share\file",
+                r"C:/dir/file",
+                r"\\?\C:\dir\file",
+            ] {
+                let path = Path::new(raw);
+                assert_eq!(confirmed_path(Some(path)).unwrap().as_os_str(), raw);
+                assert_eq!(merge_confirmation_path(path).as_deref(), Some(raw));
+            }
+            for raw in [
+                r"\\?\Volume{01234567-89ab-cdef-0123-456789abcdef}",
+                r"\\?\volume{01234567-89ab-cdef-0123-456789abcdef}\",
+                r"\\?\GLOBALROOT",
+                r"\\?\C:/",
+                r"\\?\C:/foo",
+                r"\\?\C:/foo\bar",
+            ] {
+                structural(raw);
+                assert_eq!(merge_confirmation_path(Path::new(raw)), None);
+            }
+        }
+
+        #[cfg(windows)]
+        #[test]
+        fn excluded_confirmation_prefixes() {
+            for raw in [
+                r"\\?\gLoBaLrOoT\Device\HarddiskVolume1\file",
+                r"\\?\Other\file",
+                r"\\?\Volume{}\file",
+                r"\\?\Volume{01234567-89ab-cdef-0123-456789abcdef}suffix\file",
+                r"\\?\Volume{01234567-89ab-cdef-0123-456789abcdef}/file\name",
+                r"\\?\Volume[01234567-89ab-cdef-0123-456789abcdef]\file",
+                r"\\?\Volume[01234567-89ab-cdef-0123-456789abcdef}\file",
+                r"\\?\Device{01234567-89ab-cdef-0123-456789abcdef}\file",
+                r"\\?\Volume{01234567-89ab-cdef-0123-456789abcdef]\file",
+                r"\\?\Volume{01234567-89ab-cdef-0123-456789abcdeg}\file",
+                r"\\?\Volume{01234567_89ab-cdef-0123-456789abcdef}\file",
+                r"\\?\Volume{0123456-789ab-cdef-0123-456789abcdef}\file",
+                r"\\?\Volume{01234567-89ab-cdef-0123-456789abcde}\file",
+                r"\\?\Volume{01234567-89ab-cdef-0123-456789abcdef0}\file",
+                r"\\?\Volume{01234567-89ab-cdef-0123-456789abcdef}\file:stream",
+            ] {
+                let path = Path::new(raw);
+                invalid(
+                    Some(path),
+                    &format!(
+                        "Cannot confirm overwrite for a Windows device, stream, or trailing dot/space path: {raw}"
+                    ),
+                );
+                assert_eq!(merge_confirmation_path(path), None, "{raw}");
+                assert_eq!(
+                    consent_path_with(Path::new("file"), |_| Ok(path.to_owned())),
+                    None
+                );
             }
         }
 

@@ -24,6 +24,63 @@ test('parsePositiveSafeIntegerMib rejects invalid strings without rounding and a
   assert.deepEqual(ok, { ok: true, value: 500 });
 });
 
+test('merge consent omits only empty output and preserves spaces in the first request', async () => {
+  for (const [input, expected] of [['', null], ['   ', '   '], ['my  report.bin', 'my  report.bin']]) {
+    const calls = [];
+    const locks = [];
+    const outcome = await app.executeMergeWithConsent({
+      bundlePath: 'data.bin.chunks',
+      outputPath: input,
+      createProgressChannel: () => '__CHANNEL__:1',
+      onLockChange: locked => locks.push(locked),
+      invoke: async (command, args) => {
+        calls.push({ command, ...args, locks: [...locks] });
+        return { destination_path: 'result.bin' };
+      },
+      ask: async () => assert.fail('no collision'),
+    });
+
+    assert.deepEqual(calls, [{
+      command: 'run_merge', bundlePath: 'data.bin.chunks', outputPath: expected,
+      force: false, onProgress: '__CHANNEL__:1', locks: [true],
+    }]);
+    assert.equal(outcome.status, 'ok');
+    assert.deepEqual(locks, [true, false]);
+  }
+});
+
+test('merge consent returns an ineligible collision or folder error without asking or retrying', async () => {
+  for (const [outputPath, code, message] of [
+    ['//?/GLOBALROOT/Device/file', 'DestinationAlreadyExists', 'File already exists: //?/GLOBALROOT/Device/file'],
+    ['missing/', 'Io', 'File system error: Output directory does not exist: missing/'],
+  ]) {
+    const error = Object.freeze({ code, message, path: null });
+    const calls = [];
+    const locks = [];
+    let questions = 0;
+    const outcome = await app.executeMergeWithConsent({
+      bundlePath: 'data.bin.chunks',
+      outputPath,
+      createProgressChannel: () => `__CHANNEL__:${calls.length + 1}`,
+      onLockChange: locked => locks.push(locked),
+      invoke: async (command, args) => {
+        calls.push({ command, ...args });
+        throw error;
+      },
+      ask: async () => { questions += 1; return true; },
+    });
+
+    assert.deepEqual(calls, [{
+      command: 'run_merge', bundlePath: 'data.bin.chunks', outputPath,
+      force: false, onProgress: '__CHANNEL__:1',
+    }]);
+    assert.equal(questions, 0);
+    assert.equal(outcome.status, 'error');
+    assert.equal(outcome.error, error);
+    assert.deepEqual(locks, [true, false]);
+  }
+});
+
 test('merge overwrite consent: decline sends one force:false call and no retry', async () => {
   const invokes = [];
   const asks = [];

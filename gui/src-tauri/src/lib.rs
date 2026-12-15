@@ -378,6 +378,59 @@ mod merge_command {
     }
 
     #[test]
+    fn folder_selection_preserves_error_spelling_and_appends_the_filename_once() {
+        use std::fs;
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let source = root.join("my  report.bin");
+        fs::write(&source, b"NEW").unwrap();
+        let bundle = chunker_core::split_file(&source, root, 1 << 20, None, |_| {})
+            .unwrap()
+            .bundle_path;
+        let blocker = root.join("file");
+        fs::write(&blocker, b"KEEP").unwrap();
+        let folder = root.join("out");
+        fs::create_dir(&folder).unwrap();
+        let send = session();
+        let select = |output: &std::path::Path, channel: u32| {
+            send(json!({
+                "bundlePath": bundle, "outputPath": output, "force": false,
+                "onProgress": format!("__CHANNEL__:{channel}")
+            }))
+        };
+
+        for (channel, output, reason) in [
+            (1, root.join("missing/"), "Output directory does not exist"),
+            (2, root.join("file/."), "Output path is not a directory"),
+        ] {
+            let (response, events) = select(&output, channel);
+            assert!(events.is_empty());
+            assert_eq!(
+                response.unwrap_err(),
+                json!({
+                    "code": "Io", "path": null,
+                    "message": format!("File system error: {reason}: {}", output.display())
+                })
+            );
+            assert!(!root.join("missing").try_exists().unwrap());
+            assert_eq!(fs::read_to_string(&blocker).unwrap(), "KEEP");
+        }
+
+        let (response, events) = select(&folder, 3);
+        let destination = folder.join("my  report.bin");
+        assert_eq!(response.unwrap(), json!({"destination_path": destination}));
+        assert_eq!(
+            events,
+            [json!([3, 0, {"operation":"Merge","current_chunk":0,
+            "total_chunks":1,"bytes_processed":3,"total_bytes":3}])]
+        );
+        assert_eq!(fs::read_to_string(destination).unwrap(), "NEW");
+        assert_eq!(fs::read_dir(folder).unwrap().count(), 1);
+        assert_eq!(fs::read_to_string(blocker).unwrap(), "KEEP");
+    }
+
+    #[test]
     fn changed_folder_is_not_a_new_selection() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path();
