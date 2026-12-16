@@ -81,6 +81,42 @@ test('merge consent returns an ineligible collision or folder error without aski
   }
 });
 
+test('merge share root refusal never prompts or retries', async () => {
+  const bundlePath = String.raw`\\?\UnC\example\share`;
+  // Rust sends null. A filename here independently exercises the error-code guard.
+  for (const path of [null, String.raw`C:\out\data.bin`]) {
+    const error = Object.freeze({
+      code: 'InvalidArgument',
+      message: `Invalid input: Cannot determine default output directory beside root bundle path: ${bundlePath}. Specify --output.`,
+      path,
+    });
+    const calls = [];
+    const locks = [];
+    let questions = 0;
+    const outcome = await app.executeMergeWithConsent({
+      bundlePath,
+      outputPath: '',
+      createProgressChannel: () => '__CHANNEL__:1',
+      onLockChange: locked => locks.push(locked),
+      invoke: async (command, args) => {
+        calls.push({ command, args, locks: [...locks] });
+        throw error;
+      },
+      ask: async () => { questions += 1; return true; },
+    });
+
+    assert.equal(questions, 0, `unexpected overwrite question for path ${path}`);
+    assert.deepEqual(calls, [{
+      command: 'run_merge',
+      args: { bundlePath, outputPath: null, force: false, onProgress: '__CHANNEL__:1' },
+      locks: [true],
+    }]);
+    assert.equal(outcome.status, 'error');
+    assert.equal(outcome.error, error);
+    assert.deepEqual(locks, [true, false]);
+  }
+});
+
 test('merge overwrite consent: decline sends one force:false call and no retry', async () => {
   const invokes = [];
   const asks = [];
