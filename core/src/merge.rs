@@ -530,13 +530,37 @@ fn classify_default_output_route(bundle: &Path) -> DefaultOutputRoute {
     }
 }
 
+// Rust can see a bare verbatim UNC prefix without a root component, or
+// report the server as the parent when the UNC marker has mixed case.
+#[cfg(windows)]
+fn is_extended_share_root(path: &Path) -> bool {
+    let Some(tail) = path.as_os_str().as_encoded_bytes().strip_prefix(br"\\?\") else {
+        return false;
+    };
+    let mut parts = tail.split(|&b| b == b'\\');
+    let name = |s: &[u8]| !matches!(s, b"" | b"." | b"..") && !s.contains(&b'/');
+    parts.next().is_some_and(|s| s.eq_ignore_ascii_case(b"UNC"))
+        && parts.next().is_some_and(name)
+        && parts.next().is_some_and(name)
+        && parts.all(|s| s.is_empty())
+}
+
+fn root_bundle_error(bundle: &Path) -> ChunkerError {
+    ChunkerError::InvalidArgument(format!(
+        "Cannot determine default output directory beside root bundle path: {}. Specify --output.",
+        bundle.display()
+    ))
+}
+
 fn parent_from_resolved_bundle(bundle: &Path, resolved: &Path) -> Result<PathBuf, ChunkerError> {
-    resolved.parent().map(Path::to_path_buf).ok_or_else(|| {
-        ChunkerError::InvalidArgument(format!(
-            "Cannot determine default output directory beside root bundle path: {}. Specify --output.",
-            bundle.display()
-        ))
-    })
+    #[cfg(windows)]
+    if is_extended_share_root(resolved) {
+        return Err(root_bundle_error(bundle));
+    }
+    resolved
+        .parent()
+        .map(Path::to_path_buf)
+        .ok_or_else(|| root_bundle_error(bundle))
 }
 
 fn resolve_default_output_parent_with<C>(
@@ -547,6 +571,10 @@ where
     C: FnMut(&Path) -> std::io::Result<PathBuf>,
 {
     match classify_default_output_route(bundle) {
+        #[cfg(windows)]
+        DefaultOutputRoute::SafeParent if is_extended_share_root(bundle) => {
+            Err(root_bundle_error(bundle))
+        }
         DefaultOutputRoute::SafeParent => Ok(safe_parent(bundle).to_path_buf()),
         DefaultOutputRoute::LiteralRoot => parent_from_resolved_bundle(bundle, bundle),
         DefaultOutputRoute::Canonicalize {
@@ -2415,6 +2443,462 @@ mod tests {
                 .kind(),
             ErrorKind::NotFound
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn windows_share_spelling_is_an_ordinary_unix_name() {
+        let bundle = Path::new(r"sub/\\?\UNC\example\share");
+        let parent = resolve_default_output_parent_with(bundle, |_| panic!("unexpected lookup"));
+        assert_eq!(parent.unwrap().as_os_str(), "sub");
+    }
+
+    #[cfg(windows)]
+    mod share_root {
+        use super::*;
+
+        const ROOT: &str = r"\\?\UNC\example\share";
+        const MIXED: [&str; 7] = ["UnC", "UNc", "Unc", "uNC", "uNc", "unC", "unc"];
+
+        fn assert_root_error(err: ChunkerError, input: &str) {
+            let expected = format!(
+                "Cannot determine default output directory beside root bundle path: {input}. Specify --output."
+            );
+            let ChunkerError::InvalidArgument(ref inner) = err else {
+                panic!("expected root refusal for {input:?}, got {err:?}");
+            };
+            assert_eq!(inner, &expected);
+            assert_eq!(err.to_string(), format!("Invalid argument: {expected}"));
+        }
+
+        // All share spellings here are path text only. None reach a filesystem API.
+        fn resolve(input: &str, resolved: Option<&str>) -> Result<PathBuf, ChunkerError> {
+            let mut calls = 0;
+            let result = resolve_default_output_parent_with(Path::new(input), |arg| {
+                calls += 1;
+                assert_eq!(calls, 1, "repeated resolution of {input:?}");
+                assert_eq!(arg.as_os_str(), if input.is_empty() { "." } else { input });
+                Ok(PathBuf::from(resolved.expect("unexpected resolution")))
+            });
+            assert_eq!(calls, usize::from(resolved.is_some()), "{input:?}");
+            result
+        }
+
+        fn check(input: &str, resolved: Option<&str>, parent: Option<&str>) {
+            let result = resolve(input, resolved);
+            match parent {
+                Some(path) => {
+                    assert_eq!(result.unwrap().as_os_str(), path, "{input:?} {resolved:?}")
+                }
+                None => assert_root_error(result.unwrap_err(), input),
+            }
+        }
+
+        #[test]
+        fn uppercase_literal_never_defaults_to_working_folder() {
+            check(ROOT, None, None);
+        }
+
+        fn mixed_roots(trigger: Option<&str>) {
+            let mut wrong = Vec::new();
+            for marker in MIXED {
+                for end in ["", r"\", r"\\"] {
+                    let root = format!(r"\\?\{marker}\example\share{end}");
+                    let input = trigger.unwrap_or(&root);
+                    match resolve(input, trigger.map(|_| root.as_str())) {
+                        Err(err) => assert_root_error(err, input),
+                        Ok(parent) => wrong.push((root, parent)),
+                    }
+                }
+            }
+            assert!(wrong.is_empty(), "share roots given parents: {wrong:#?}");
+        }
+
+        #[test]
+        fn mixed_literals_never_select_server() {
+            mixed_roots(None);
+        }
+
+        #[test]
+        fn mixed_resolved_roots_never_select_server() {
+            mixed_roots(Some(r"child\.."));
+        }
+
+        #[test]
+        fn ordinary_roots_and_uppercase_endings() {
+            for root in [
+                r"\\example\share",
+                r"\\example\share\",
+                r"\\example\share\\",
+                "//example/share",
+                "//example/share/",
+                "//example/share///",
+                r"\\example/share",
+                r"\\?\UNC\example\share\",
+                r"\\?\UNC\example\share\\",
+                r"C:\",
+                r"\\?\C:\",
+            ] {
+                check(root, None, None);
+                check(".", Some(root), None);
+            }
+        }
+
+        #[test]
+        fn resolved_error_names_original_argument() {
+            for input in [
+                "",
+                ".",
+                "..",
+                "C:",
+                "d:.",
+                r"\\?\unc\example\share\.",
+                r"sub\..",
+            ] {
+                check(input, Some(ROOT), None);
+            }
+        }
+
+        #[test]
+        fn non_ascii_roots_and_drive_triggers() {
+            let root = r"\\?\uNc\hôte\共享";
+            check(root, None, None);
+            for input in ["", ".", "..", "C:", "d:.", r"\\example\share\sub\.."] {
+                check(input, Some(root), None);
+            }
+        }
+
+        #[test]
+        fn resolution_error_keeps_cause() {
+            let mut calls = 0;
+            let err = resolve_default_output_parent_with(Path::new(r"sub\.."), |arg| {
+                calls += 1;
+                assert_eq!(calls, 1);
+                assert_eq!(arg.as_os_str(), r"sub\..");
+                Err(io::Error::new(
+                    ErrorKind::PermissionDenied,
+                    "cannot resolve fixture",
+                ))
+            })
+            .unwrap_err();
+            assert_eq!(calls, 1);
+            let ChunkerError::Io(ref cause) = err else {
+                panic!("{err:?}")
+            };
+            assert_eq!(cause.kind(), ErrorKind::PermissionDenied);
+            assert_eq!(cause.to_string(), "cannot resolve fixture");
+            assert_eq!(err.to_string(), "I/O error: cannot resolve fixture");
+        }
+
+        #[test]
+        fn named_children_keep_native_parent() {
+            for (path, parent) in [
+                (r"\\?\UnC\example\share\bundle\\", r"\\?\UnC\example\share"),
+                (r"\\?\unc\example\share\bundle", r"\\?\unc\example\share"),
+                (r"\\?\UNC\example\share\bundle", r"\\?\UNC\example\share\"),
+                (r"\\example\share\bundle", r"\\example\share\"),
+                ("//example/share/bundle/", "//example/share/"),
+                (r"\\?\unc\hôte\共享\dossier\", r"\\?\unc\hôte\共享"),
+            ] {
+                check(path, None, Some(parent));
+                check(".", Some(path), Some(parent));
+            }
+            check("bundle", None, Some("."));
+            check("sub/bundle/.", None, Some("sub"));
+            check(r"C:sub\bundle", None, Some("C:sub"));
+        }
+
+        #[test]
+        fn excluded_spellings_keep_both_routes() {
+            // Prefix-only: the literal fallback is ".", but a resolved path
+            // with no parent already gives the old root error.
+            for path in [
+                r"\\?\UNC\ex/ample\share",
+                r"\\?\UNC\example\share/",
+                r"\\?\UNC/abc\share",
+                r"\\?\UNC",
+                r"\\?\UNC\",
+                r"\\?\UNC\example",
+                r"\\?\UNC\\share",
+                r"\\?\UNC\.\share",
+                r"\\?\UNC\..\share",
+                r"\\?\UNC\example\.",
+                r"\\?\UNC\example\..",
+                r"\\?\Volume{01234567-89ab-cdef-0123-456789abcdef}",
+            ] {
+                check(path, None, Some("."));
+                check(".", Some(path), None);
+            }
+            for (path, parent) in [
+                (r"\\?\unc\example\share/bundle", r"\\?\unc\example"),
+                (r"\\?\UnC\ex/ample\share", r"\\?\UnC\ex/ample"),
+                (r"\\?\unc\example", r"\\?\unc\"),
+                (r"\\?\unc\\share", r"\\?\unc\"),
+                (r"\\?\unc\example\\share", r"\\?\unc\example"),
+                (r"\\?\UNC\example\\share", r"\\?\UNC\example\"),
+                (r"\\?\unc\.\share", r"\\?\unc\."),
+                (r"\\?\unc\..\share", r"\\?\unc\.."),
+                (r"\\?\UNCextra\example\share", r"\\?\UNCextra\example"),
+                ("//?/UNC/example/share", "//?/UNC/example"),
+                (r"\\?/UNC/example/share", r"\\?/UNC/example"),
+                (r"//?\UNC\example\share", r"//?\UNC\example"),
+                (r"\\.\UNC\example\share", r"\\.\UNC\example"),
+                (r"\\?\GLOBALROOT\example\share", r"\\?\GLOBALROOT\example"),
+                (r"\\example", r"\"),
+            ] {
+                check(path, None, Some(parent));
+                check(".", Some(path), Some(parent));
+            }
+            check(r"\\?\UNC\example\", None, None);
+            check(".", Some(r"\\?\UNC\example\"), None);
+            for path in [r"\\?\unc\example\.", r"\\?\unc\example\.."] {
+                check(path, Some(r"C:\local\bundle"), Some(r"C:\local"));
+                check(".", Some(path), Some(r"\\?\unc\example"));
+            }
+        }
+
+        use std::collections::BTreeMap;
+        use std::fs;
+
+        #[derive(Clone, Copy, Debug)]
+        enum Case {
+            Root { force: bool, occupied: bool },
+            MissingChunk,
+            Cancelled,
+            InvalidManifest,
+            Explicit,
+        }
+
+        // Include empty directories and exact bytes of every small fixture file.
+        fn snapshot() -> BTreeMap<PathBuf, Option<Vec<u8>>> {
+            let mut entries = BTreeMap::new();
+            let mut dirs = vec![PathBuf::from(".")];
+            while let Some(dir) = dirs.pop() {
+                for entry in fs::read_dir(dir).unwrap() {
+                    let entry = entry.unwrap();
+                    let kind = entry.file_type().unwrap();
+                    let path = entry.path();
+                    if kind.is_dir() {
+                        dirs.push(path.clone());
+                        entries.insert(path, None);
+                    } else {
+                        assert!(kind.is_file());
+                        entries.insert(path.clone(), Some(read_bounded(&path, 4096).unwrap()));
+                    }
+                }
+            }
+            entries
+        }
+
+        fn run_case(case: Case) {
+            const INPUT: &str = r"sub\data.bin.chunks\child\..";
+            const PAYLOAD: &[u8] = b"original payload";
+            let explicit = Path::new(r"input\restored.bin");
+            fs::create_dir("input").unwrap();
+            fs::create_dir("sub").unwrap();
+            let source = Path::new(r"input\data.bin");
+            fs::write(source, PAYLOAD).unwrap();
+            let bundle = split_file(source, Path::new("sub"), BUFFER_SIZE as u64, None, |_| {})
+                .unwrap()
+                .bundle_path;
+            fs::create_dir(bundle.join("child")).unwrap();
+            let mut manifest = load_manifest(&bundle).unwrap();
+            assert_eq!(manifest.total_chunks, 1);
+            match case {
+                Case::MissingChunk => fs::remove_file(bundle.join("part-0000.chk")).unwrap(),
+                Case::InvalidManifest | Case::Cancelled => {
+                    manifest.version = 99;
+                    fs::write(
+                        bundle.join("manifest.json"),
+                        serde_json::to_vec(&manifest).unwrap(),
+                    )
+                    .unwrap();
+                }
+                _ => {}
+            }
+            if !matches!(
+                case,
+                Case::Root {
+                    occupied: false,
+                    ..
+                }
+            ) {
+                fs::write("data.bin", b"KEEP").unwrap();
+            }
+            let mut expected = snapshot();
+            let output = matches!(case, Case::Explicit).then_some(explicit);
+            let force = matches!(case, Case::Root { force: true, .. });
+            let token = Arc::new(AtomicBool::new(matches!(case, Case::Cancelled)));
+            let mut calls = 0;
+            let mut progress = Vec::new();
+            let result = merge_bundle_with_canonicalize_for_test(
+                Path::new(INPUT),
+                output,
+                force,
+                Some(&token),
+                |arg| {
+                    calls += 1;
+                    assert_eq!(calls, 1, "repeated resolution");
+                    assert_eq!(arg.as_os_str(), INPUT);
+                    Ok(PathBuf::from(ROOT))
+                },
+                |event| progress.push(event.bytes_processed),
+            );
+            let resolve = matches!(case, Case::Root { .. } | Case::MissingChunk);
+            assert_eq!(calls, usize::from(resolve), "resolution count for {case:?}");
+            if output.is_none() {
+                assert!(
+                    progress.is_empty(),
+                    "unexpected progress for {case:?}: {progress:?}"
+                );
+            }
+            match case {
+                Case::Root { .. } | Case::MissingChunk => {
+                    assert_root_error(result.unwrap_err(), INPUT)
+                }
+                Case::Cancelled => {
+                    let err = result.unwrap_err();
+                    assert!(matches!(err, ChunkerError::Cancelled), "{err:?}");
+                    assert_eq!(err.to_string(), "Operation cancelled by user");
+                }
+                Case::InvalidManifest => {
+                    let err = result.unwrap_err();
+                    assert!(
+                        matches!(&err, ChunkerError::InvalidManifest(s) if s == "Unsupported version or hash algorithm"),
+                        "{err:?}"
+                    );
+                    assert_eq!(
+                        err.to_string(),
+                        "Invalid manifest: Unsupported version or hash algorithm"
+                    );
+                }
+                Case::Explicit => {
+                    assert_eq!(result.unwrap().as_os_str(), explicit.as_os_str());
+                    assert_eq!(progress, [PAYLOAD.len() as u64]);
+                    expected.insert(Path::new(".").join(explicit), Some(PAYLOAD.to_vec()));
+                }
+            }
+            assert_eq!(snapshot(), expected, "files changed for {case:?}");
+        }
+
+        // A broken fallback can write to the cwd. Bind each child to the exact
+        // test and its own empty local cwd; never write to an inherited path.
+        fn isolated(test: &str, cases: &[Case]) {
+            use std::process::Command;
+            use std::time::{Duration, Instant};
+
+            const KEY: &str = "CHUNKER_SHARE_ROOT_CASE";
+            let name = format!("merge::tests::share_root::{test}");
+            if let Some(value) = std::env::var_os(KEY) {
+                let index: usize = value.to_str().unwrap().parse().unwrap();
+                let cwd = std::env::current_dir().unwrap();
+                let mut args = std::env::args_os().skip(1);
+                assert_eq!(args.next().unwrap(), "--exact");
+                assert_eq!(args.next().unwrap(), name.as_str());
+                assert_eq!(args.next().unwrap(), "--skip");
+                assert_eq!(
+                    args.next().unwrap(),
+                    cwd.join(index.to_string()).as_os_str()
+                );
+                assert!(args.next().is_none());
+                assert!(
+                    cwd.file_name()
+                        .unwrap()
+                        .as_encoded_bytes()
+                        .starts_with(b"a3-01-")
+                );
+                windows_fixture_drive_letter(&cwd);
+                assert!(snapshot_dir_names(&cwd).is_empty());
+                run_case(cases[index]);
+                fs::write("complete", name).unwrap();
+                return;
+            }
+
+            for (index, case) in cases.iter().enumerate() {
+                let temp = tempfile::Builder::new().prefix("a3-01-").tempdir().unwrap();
+                let dir = temp.path();
+                let log = tempfile::NamedTempFile::new().unwrap();
+                let mut child = Command::new(std::env::current_exe().unwrap())
+                    .current_dir(dir)
+                    .env(KEY, index.to_string())
+                    .args(["--exact", &name, "--skip"])
+                    .arg(dir.join(index.to_string()))
+                    .stdout(log.as_file().try_clone().unwrap())
+                    .stderr(log.as_file().try_clone().unwrap())
+                    .spawn()
+                    .unwrap();
+                let start = Instant::now();
+                let status = loop {
+                    if let Some(status) = child.try_wait().unwrap() {
+                        break status;
+                    }
+                    if start.elapsed() >= Duration::from_secs(30) {
+                        let _ = child.kill();
+                        child.wait().unwrap();
+                        panic!("share root child timed out: {case:?}");
+                    }
+                    std::thread::yield_now();
+                };
+                let output = read_bounded(log.path(), 65536).unwrap();
+                let text = String::from_utf8_lossy(&output);
+                assert!(status.success(), "{case:?}: {text}");
+                let marker = read_bounded(&dir.join("complete"), 256);
+                assert_eq!(
+                    marker.as_deref().ok(),
+                    Some(name.as_bytes()),
+                    "missing completion for {case:?}: {text}"
+                );
+            }
+        }
+
+        #[test]
+        fn root_precedes_output() {
+            use Case::Root;
+            isolated(
+                "root_precedes_output",
+                &[
+                    Root {
+                        force: true,
+                        occupied: true,
+                    },
+                    Root {
+                        force: true,
+                        occupied: false,
+                    },
+                    Root {
+                        force: false,
+                        occupied: true,
+                    },
+                    Root {
+                        force: false,
+                        occupied: false,
+                    },
+                ],
+            );
+        }
+
+        #[test]
+        fn root_precedes_missing_chunk() {
+            isolated("root_precedes_missing_chunk", &[Case::MissingChunk]);
+        }
+
+        #[test]
+        fn cancel_precedes_bad_bundle() {
+            isolated("cancel_precedes_bad_bundle", &[Case::Cancelled]);
+        }
+
+        #[test]
+        fn invalid_manifest_precedes_resolution() {
+            isolated(
+                "invalid_manifest_precedes_resolution",
+                &[Case::InvalidManifest],
+            );
+        }
+
+        #[test]
+        fn explicit_bypasses_resolution() {
+            isolated("explicit_bypasses_resolution", &[Case::Explicit]);
+        }
     }
 
     #[test]

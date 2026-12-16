@@ -147,6 +147,21 @@ mod tests {
     use super::GuiError;
 
     #[test]
+    fn share_root_selection_has_no_retry_path() {
+        let error = GuiError::from_merge_selection(ChunkerError::InvalidArgument(
+            r"Cannot determine default output directory beside root bundle path: \\?\UnC\example\share. Specify --output.".into(),
+        ));
+        assert_eq!(
+            serde_json::to_value(error).unwrap(),
+            serde_json::json!({
+                "code": "InvalidArgument",
+                "message": r"Invalid input: Cannot determine default output directory beside root bundle path: \\?\UnC\example\share. Specify --output.",
+                "path": null
+            })
+        );
+    }
+
+    #[test]
     fn maps_all_eleven_core_variants_and_gui_lifecycle_errors() {
         let arg = GuiError::from(ChunkerError::InvalidArgument(
             "chunk size must be at least 1 MiB".to_string(),
