@@ -16,6 +16,154 @@ use chunker_core::security::{
     extract_filename, make_tmp_path, safe_parent, validate_plain_filename,
 };
 
+mod drive_relative {
+    use super::*;
+
+    fn rejected(err: ChunkerError, reason: &str) {
+        assert_eq!(
+            err.to_string(),
+            format!("Invalid or unsafe filename: {reason}")
+        );
+        assert!(matches!(err, ChunkerError::InvalidFilename(s) if s == reason));
+    }
+
+    fn illegal(name: &str) -> String {
+        format!("Filename '{name}' contains illegal or control characters")
+    }
+
+    #[test]
+    fn plain_names_keep_the_colon_error() {
+        for name in ["D:hello.bin", "d:hello.bin"] {
+            rejected(validate_plain_filename(name).unwrap_err(), &illegal(name));
+            #[cfg(unix)]
+            rejected(
+                extract_filename(Path::new(name)).unwrap_err(),
+                &illegal(name),
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn extracts_uppercase_drive() {
+        assert_eq!(
+            extract_filename(Path::new("D:hello.bin")).unwrap(),
+            "hello.bin"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn extracts_lowercase_drive_and_multiple_dots() {
+        assert_eq!(
+            extract_filename(Path::new("d:archive.tar.gz")).unwrap(),
+            "archive.tar.gz"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn preserves_unicode_and_spaces() {
+        assert_eq!(
+            extract_filename(Path::new("D:résumé 1.txt")).unwrap(),
+            "résumé 1.txt"
+        );
+        assert_eq!(
+            extract_filename(Path::new("Z: 旅行.bin")).unwrap(),
+            " 旅行.bin"
+        );
+    }
+
+    #[test]
+    fn keeps_two_separator_extraction() {
+        for path in [
+            "hello.bin",
+            "/hello.bin",
+            r"D:\hello.bin",
+            "D:/hello.bin",
+            r"D:.\hello.bin",
+            r"D:sub\hello.bin",
+            r"one\two/hello.bin",
+            r"one/two\hello.bin",
+            r"\\server\share\hello.bin",
+            r"\\?\D:\hello.bin",
+            r"\\.\D:\hello.bin",
+            r"\\?\UNC\host\share\hello.bin",
+        ] {
+            assert_eq!(
+                extract_filename(Path::new(path)).unwrap(),
+                "hello.bin",
+                "{path}"
+            );
+        }
+    }
+
+    #[test]
+    fn nested_drive_is_never_stripped() {
+        for path in [
+            r"folder\D:bar",
+            "folder/D:bar",
+            r"D:sub\D:bar",
+            r"\\?\D:bar",
+            r"\\.\D:bar",
+        ] {
+            rejected(
+                extract_filename(Path::new(path)).unwrap_err(),
+                &illegal("D:bar"),
+            );
+        }
+    }
+
+    #[test]
+    fn invalid_tails_keep_original_diagnostics() {
+        for path in [
+            "D:NUL.txt",
+            "D:con",
+            "D:Com1.a.b",
+            "D:",
+            "D:.",
+            "D:..",
+            "D:name.",
+            "D:name ",
+            "D:name:stream",
+            "D:E:name",
+            "D:\u{1f}bad",
+            "D:bad?",
+            "1:name",
+            "é:name",
+            "字:name",
+            ":name",
+            "D:hello.bin/",
+            r"D:hello.bin\",
+        ] {
+            let original = path.trim_end_matches(['/', '\\']);
+            rejected(
+                extract_filename(Path::new(path)).unwrap_err(),
+                &illegal(original),
+            );
+        }
+    }
+
+    #[cfg(any(windows, unix))]
+    #[test]
+    fn rejects_invalid_text_before_extraction() {
+        #[cfg(windows)]
+        let path = {
+            use std::os::windows::ffi::OsStringExt;
+            std::ffi::OsString::from_wide(&[68, 58, 0xd800, 92, 97])
+        };
+        #[cfg(unix)]
+        let path = {
+            use std::os::unix::ffi::OsStringExt;
+            std::ffi::OsString::from_vec(b"D:\xff/a".to_vec())
+        };
+        rejected(
+            extract_filename(Path::new(&path)).unwrap_err(),
+            "Path is not valid UTF-8",
+        );
+    }
+}
+
 #[test]
 fn test_chunker_error_formatting() {
     let err_arg = ChunkerError::InvalidArgument("chunk size too small".into());

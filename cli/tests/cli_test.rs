@@ -1089,6 +1089,140 @@ fn test_cli_merge_bare_relative_output_file() {
 }
 
 #[cfg(windows)]
+mod drive_relative {
+    use super::*;
+    use std::fs;
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    fn run(cwd: &Path, args: &[&str], expected: &str) -> String {
+        let mut child = chunker_bin()
+            .current_dir(cwd)
+            .args(args)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let start = Instant::now();
+        while child.try_wait().unwrap().is_none() {
+            if start.elapsed() > Duration::from_secs(30) {
+                child.kill().unwrap();
+                child.wait().unwrap();
+                panic!("timed out: {args:?}");
+            }
+            std::thread::yield_now();
+        }
+        let output = child.wait_with_output().unwrap();
+        assert_eq!(output.status.code(), Some(0), "{args:?}: {output:?}");
+        assert!(output.stderr.is_empty(), "{output:?}");
+        let text = String::from_utf8(output.stdout).unwrap();
+        assert_eq!(text, expected);
+        text
+    }
+
+    fn case(name: &str, lower: bool, explicit: bool) {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let drive = windows_drive_letter_for_fixture(root);
+        let drive = if lower {
+            drive.to_ascii_lowercase()
+        } else {
+            drive
+        };
+        let input = format!("{drive}:{name}");
+        let source = root.join(name);
+        fs::write(&source, b"original").unwrap();
+        let mut args = vec!["split", &input, "--chunk-size", "1"];
+        let (location, spelling) = if explicit {
+            fs::create_dir(root.join("out")).unwrap();
+            args.extend(["--output", "out"]);
+            (root.join("out"), format!(r"out\{name}.chunks"))
+        } else {
+            (root.to_owned(), format!("{drive}:{name}.chunks"))
+        };
+        let bundle = location.join(format!("{name}.chunks"));
+        for suffix in ["", "Reused chunks: 1\n"] {
+            let text = run(
+                root,
+                &args,
+                &format!("Created bundle: {spelling}\n{suffix}"),
+            );
+            let reported = text
+                .lines()
+                .next()
+                .unwrap()
+                .strip_prefix("Created bundle: ")
+                .unwrap();
+            assert_eq!(read_file_bytes(&source), b"original");
+            assert_eq!(fs::read_dir(root).unwrap().count(), 2);
+            if explicit {
+                assert_eq!(fs::read_dir(&location).unwrap().count(), 1);
+            }
+            assert_eq!(fs::read_dir(&bundle).unwrap().count(), 2);
+            assert_eq!(
+                chunker_core::load_manifest(&bundle)
+                    .unwrap()
+                    .original_file
+                    .name,
+                name
+            );
+            assert_eq!(read_file_bytes(&bundle.join("part-0000.chk")), b"original");
+            run(
+                root,
+                &["verify", reported],
+                &format!("Verified bundle: {spelling}\n"),
+            );
+        }
+    }
+
+    #[test]
+    fn default_output() {
+        case("hello.bin", false, false);
+    }
+
+    #[test]
+    fn explicit_output() {
+        case("hello.bin", false, true);
+    }
+
+    #[test]
+    fn lowercase_unicode() {
+        case("résumé 1.tar.gz", true, false);
+        case("résumé 1.tar.gz", true, true);
+    }
+
+    #[test]
+    fn ordinary_and_qualified_inputs() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let drive = windows_drive_letter_for_fixture(root);
+        fs::create_dir(root.join("sub")).unwrap();
+        fs::write(root.join("hello.bin"), b"root").unwrap();
+        fs::write(root.join(r"sub\hello.bin"), b"nested").unwrap();
+        for (i, input) in [
+            "hello.bin".to_owned(),
+            format!(r"{drive}:.\hello.bin"),
+            root.join("hello.bin").to_str().unwrap().to_owned(),
+            format!(r"{drive}:sub\hello.bin"),
+            format!(r"{drive}:.\sub/hello.bin"),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let out = format!("out{i}");
+            fs::create_dir(root.join(&out)).unwrap();
+            run(
+                root,
+                &["split", input, "--output", &out],
+                &format!("Created bundle: {out}\\hello.bin.chunks\n"),
+            );
+            let bytes = read_file_bytes(&root.join(out).join(r"hello.bin.chunks\part-0000.chk"));
+            assert_eq!(bytes, if i < 3 { &b"root"[..] } else { &b"nested"[..] });
+        }
+    }
+}
+
+#[cfg(windows)]
 fn windows_drive_letter_for_fixture(path: &Path) -> char {
     let canon = std::fs::canonicalize(path).expect("canonicalize Windows fixture path");
     match canon.components().next() {

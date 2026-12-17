@@ -152,8 +152,8 @@ where
 }
 
 #[tauri::command]
-async fn run_split(
-    app: tauri::AppHandle,
+async fn run_split<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
     state: tauri::State<'_, JobRunner>,
     input_path: PathBuf,
     output_dir: Option<PathBuf>,
@@ -331,11 +331,17 @@ mod merge_command {
     use tauri::test::{INVOKE_KEY, mock_builder, mock_context, noop_assets};
 
     pub(super) fn session() -> impl Fn(Value) -> (Result<Value, Value>, Vec<Value>) {
+        command_session("run_merge")
+    }
+
+    pub(super) fn command_session(
+        cmd: &'static str,
+    ) -> impl Fn(Value) -> (Result<Value, Value>, Vec<Value>) {
         let events = Arc::new(Mutex::new(Vec::new()));
         let sink = events.clone();
         let app = mock_builder()
             .manage(JobRunner::new())
-            .invoke_handler(tauri::generate_handler![run_merge])
+            .invoke_handler(tauri::generate_handler![run_merge, run_split])
             .channel_interceptor(move |_, channel, index, body| {
                 let InvokeResponseBody::Json(text) = body else {
                     panic!("expected JSON progress");
@@ -359,7 +365,7 @@ mod merge_command {
             };
             window.clone().on_message(
                 tauri::webview::InvokeRequest {
-                    cmd: "run_merge".into(),
+                    cmd: cmd.into(),
                     callback: CallbackFn(10),
                     error: CallbackFn(11),
                     url: url.parse().unwrap(),
@@ -374,6 +380,158 @@ mod merge_command {
                 InvokeResponse::Err(error) => Err(error.0),
             };
             (response, std::mem::take(&mut *events.lock().unwrap()))
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn drive_relative_split() {
+        use std::fs;
+        use std::io::Read;
+        use std::path::{Component, Path, Prefix};
+        use std::process::{Command, Stdio};
+        use std::time::Instant;
+
+        const TEST: &str = "merge_command::drive_relative_split";
+        const KEY: &str = "CHUNKER_GUI_DRIVE_FIXTURE";
+        if let Some(expected) = std::env::var_os(KEY) {
+            assert_eq!(
+                std::env::args().skip(1).collect::<Vec<_>>(),
+                ["--exact", TEST]
+            );
+            let root = std::env::current_dir().unwrap().canonicalize().unwrap();
+            assert_eq!(root.as_os_str(), expected);
+            assert_eq!(
+                root.parent().unwrap(),
+                std::env::temp_dir().canonicalize().unwrap()
+            );
+            assert!(
+                root.file_name()
+                    .unwrap()
+                    .to_str()
+                    .unwrap()
+                    .starts_with("chunker-gui-")
+            );
+            let Some(Component::Prefix(prefix)) = root.components().next() else {
+                panic!("missing drive")
+            };
+            let Prefix::VerbatimDisk(letter) = prefix.kind() else {
+                panic!("expected a local fixture")
+            };
+            let drive = char::from(letter);
+            let input = format!("{drive}:hello.bin");
+            let source = root.join("hello.bin");
+            assert_eq!(Path::new(&input).canonicalize().unwrap(), source);
+            let check_bytes = |path: &Path| {
+                let mut bytes = Vec::new();
+                fs::File::open(path)
+                    .unwrap()
+                    .take(5)
+                    .read_to_end(&mut bytes)
+                    .unwrap();
+                assert_eq!(bytes, b"data");
+            };
+            check_bytes(&source);
+            let explicit = root.join("out").exists();
+            let (output, spelling, location) = if explicit {
+                (
+                    Some("out"),
+                    r"out\hello.bin.chunks".to_owned(),
+                    root.join("out"),
+                )
+            } else {
+                (None, format!("{input}.chunks"), root.clone())
+            };
+            assert_eq!(
+                fs::read_dir(&root).unwrap().count(),
+                1 + usize::from(explicit)
+            );
+            assert_eq!(
+                Path::new(&spelling)
+                    .parent()
+                    .unwrap()
+                    .canonicalize()
+                    .unwrap(),
+                location
+            );
+            if explicit {
+                assert_eq!(fs::read_dir(&location).unwrap().count(), 0);
+            }
+            let bundle = location.join("hello.bin.chunks");
+            let send = command_session("run_split");
+            for reused in 0..=1 {
+                let (response, events) = send(json!({
+                    "inputPath": input, "outputDir": output, "chunkSizeMib": 1,
+                    "onProgress": "__CHANNEL__:7"
+                }));
+                assert_eq!(
+                    response,
+                    Ok(json!({"bundle_path": spelling, "reused_chunks": reused}))
+                );
+                assert_eq!(
+                    events,
+                    [json!([7, 0, {"operation":"Split","current_chunk":0,
+                    "total_chunks":1,"bytes_processed":4,"total_bytes":4}])]
+                );
+                let result = response.unwrap();
+                let reported = Path::new(result["bundle_path"].as_str().unwrap());
+                assert_eq!(reported.canonicalize().unwrap(), bundle);
+                check_bytes(&source);
+                assert_eq!(fs::read_dir(&root).unwrap().count(), 2);
+                if explicit {
+                    assert_eq!(fs::read_dir(&location).unwrap().count(), 1);
+                }
+                assert_eq!(fs::read_dir(&bundle).unwrap().count(), 2);
+                assert_eq!(
+                    chunker_core::load_manifest(&bundle)
+                        .unwrap()
+                        .original_file
+                        .name,
+                    "hello.bin"
+                );
+                check_bytes(&bundle.join("part-0000.chk"));
+                chunker_core::verify_bundle(reported, None, |_| {}).unwrap();
+            }
+            return;
+        }
+        for explicit in [false, true] {
+            let temp = tempfile::Builder::new()
+                .prefix("chunker-gui-")
+                .tempdir()
+                .unwrap();
+            fs::write(temp.path().join("hello.bin"), b"data").unwrap();
+            if explicit {
+                fs::create_dir(temp.path().join("out")).unwrap();
+            }
+            let mut child = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", TEST])
+                .current_dir(temp.path())
+                .env(KEY, temp.path().canonicalize().unwrap())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let start = Instant::now();
+            while child.try_wait().unwrap().is_none() {
+                if start.elapsed() > Duration::from_secs(30) {
+                    child.kill().unwrap();
+                    child.wait().unwrap();
+                    panic!("Split command child timed out");
+                }
+                std::thread::yield_now();
+            }
+            let result = child.wait_with_output().unwrap();
+            let text = String::from_utf8(result.stdout).unwrap();
+            assert!(
+                result.status.success(),
+                "{text} {}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+            assert!(
+                text.contains(&format!("test {TEST} ... ok"))
+                    && text.contains("1 passed; 0 failed"),
+                "{text}"
+            );
         }
     }
 

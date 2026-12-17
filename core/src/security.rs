@@ -71,10 +71,27 @@ pub fn validate_plain_filename(file_name: &str) -> Result<String, ChunkerError> 
 
 /// Extracts the final component of an input path using both `/` and `\`,
 /// and verifies that it is a safe plain filename.
+///
+/// On Windows, a drive-relative input such as `D:hello.bin` contributes only
+/// `hello.bin` to the bundle. Invalid names retain the original diagnostic.
 pub fn extract_filename(input_path: &Path) -> Result<String, ChunkerError> {
     let s = input_path
         .to_str()
         .ok_or_else(|| ChunkerError::InvalidFilename("Path is not valid UTF-8".into()))?;
+
+    #[cfg(windows)]
+    {
+        let bytes = s.as_bytes();
+        if bytes.len() > 2
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && !s.contains(['/', '\\'])
+        {
+            if let Ok(name) = validate_plain_filename(&s[2..]) {
+                return Ok(name);
+            }
+        }
+    }
 
     let last = s
         .split(['/', '\\'])
