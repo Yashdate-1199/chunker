@@ -70,6 +70,9 @@ jobs:
       - name: Verify Rust toolchain and record build target
         id: rust
         shell: bash
+        env:
+          RUNNER_LABEL: ${{ matrix.os }}
+          PLATFORM_NAME: ${{ steps.meta.outputs.platform }}
         run: |
           set -euo pipefail
           version_output="$(rustc --version)"
@@ -91,12 +94,7 @@ jobs:
             exit 1
           fi
 
-          case "$target_triple" in
-            x86_64-*) arch="x64" ;;
-            aarch64-*) arch="arm64" ;;
-            i686-*) arch="x86" ;;
-            *) arch="${target_triple%%-*}" ;;
-          esac
+          arch="$(RUST_TARGET="$target_triple" python -B scripts/validate_installers.py --arch)"
 
           printf 'Rust target triple: %s (arch=%s)\n' "$target_triple" "$arch"
           {
@@ -165,199 +163,22 @@ jobs:
           set -euo pipefail
           cargo tauri build --ci --bundles dmg -- --locked
 
-      - name: Validate and stage Windows NSIS installer
-        if: matrix.os == 'windows-latest'
-        shell: pwsh
-        env:
-          FULL_SHA: ${{ steps.meta.outputs.full_sha }}
-          APP_VERSION: ${{ steps.meta.outputs.app_version }}
-          RUNNER_LABEL: ${{ matrix.os }}
-          RUST_TARGET: ${{ steps.rust.outputs.target }}
-          RUSTC_VERSION: ${{ steps.rust.outputs.rustc_version }}
-          TAURI_CLI_VERSION: ${{ steps.tauri_cli.outputs.version }}
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $bundleRoot = Join-Path $env:CARGO_TARGET_DIR 'release\bundle'
-          $nsisDir = Join-Path $bundleRoot 'nsis'
-          $stageDir = Join-Path $env:RUNNER_TEMP 'artifact-stage'
-
-          if (Test-Path -LiteralPath $stageDir) {
-            Remove-Item -LiteralPath $stageDir -Recurse -Force
-          }
-          New-Item -ItemType Directory -Path $stageDir -Force | Out-Null
-
-          if (-not (Test-Path -LiteralPath $nsisDir -PathType Container)) {
-            Write-Error "Missing expected NSIS bundle directory: $nsisDir"
-            exit 1
-          }
-
-          Write-Output "=== NSIS bundle directory listing ($nsisDir) ==="
-          Get-ChildItem -LiteralPath $nsisDir -Force | Format-Table Name, Length, Mode -AutoSize | Out-String | Write-Output
-
-          $allFiles = @(Get-ChildItem -LiteralPath $nsisDir -File)
-          $exeFiles = @($allFiles | Where-Object { $_.Extension -ieq '.exe' })
-          if ($allFiles.Count -ne 1 -or $exeFiles.Count -ne 1) {
-            Write-Error "Expected exactly one .exe installer and no stray files in $nsisDir (files=$($allFiles.Count), exe=$($exeFiles.Count))"
-            exit 1
-          }
-
-          $installer = $exeFiles[0]
-          if ($installer.Length -le 0) {
-            Write-Error "Installer file is empty: $($installer.FullName)"
-            exit 1
-          }
-          if ($installer.Name -notlike "*_$($env:APP_VERSION)_*") {
-            Write-Error "Installer filename '$($installer.Name)' does not identify version '$($env:APP_VERSION)'"
-            exit 1
-          }
-
-          $stagedPath = Join-Path $stageDir $installer.Name
-          Copy-Item -LiteralPath $installer.FullName -Destination $stagedPath -Force
-          $hash = (Get-FileHash -LiteralPath $stagedPath -Algorithm SHA256).Hash.ToLowerInvariant()
-
-          Write-Output "Validated installer: $($installer.Name) ($($installer.Length) bytes) sha256=$hash"
-
-          Set-Content -LiteralPath (Join-Path $stageDir 'SHA256SUMS') -Value ("$hash  $($installer.Name)") -Encoding utf8
-
-          @(
-            "Status: Built for owner smoke testing only; unsigned and unnotarized for release."
-            "Install and launch checks: Pending owner Windows smoke test (NSIS + WebView2 check)."
-            "Commit SHA: $($env:FULL_SHA)"
-            "Runner label: $($env:RUNNER_LABEL)"
-            "Rust target triple: $($env:RUST_TARGET)"
-            "Rust version: $($env:RUSTC_VERSION)"
-            "Tauri CLI version: $($env:TAURI_CLI_VERSION)"
-            "Configured app version: $($env:APP_VERSION)"
-            "Validated installers:"
-            "  - $($installer.Name) ($($installer.Length) bytes, sha256=$hash)"
-          ) | Set-Content -LiteralPath (Join-Path $stageDir 'BUILD_RECORD.txt') -Encoding utf8
-
-      - name: Validate and stage Unix installers
-        if: matrix.os != 'windows-latest'
+      - name: Validate and stage installers
         shell: bash
         env:
-          FULL_SHA: ${{ steps.meta.outputs.full_sha }}
-          APP_VERSION: ${{ steps.meta.outputs.app_version }}
           RUNNER_LABEL: ${{ matrix.os }}
           PLATFORM_NAME: ${{ steps.meta.outputs.platform }}
           RUST_TARGET: ${{ steps.rust.outputs.target }}
+          RUST_ARCH: ${{ steps.rust.outputs.arch }}
+          FULL_SHA: ${{ steps.meta.outputs.full_sha }}
+          SHORT_SHA: ${{ steps.meta.outputs.short_sha }}
+          APP_VERSION: ${{ steps.meta.outputs.app_version }}
           RUSTC_VERSION: ${{ steps.rust.outputs.rustc_version }}
           TAURI_CLI_VERSION: ${{ steps.tauri_cli.outputs.version }}
         run: |
           set -euo pipefail
-          bundle_root="${CARGO_TARGET_DIR}/release/bundle"
-          stage_dir="${RUNNER_TEMP}/artifact-stage"
-          rm -rf "$stage_dir"
-          mkdir -p "$stage_dir"
-
-          validate_single_file() {
-            local dir="$1"
-            local ext="$2"
-            local allow_helpers="${3:-none}"
-            if [[ ! -d "$dir" ]]; then
-              echo "Missing expected bundle directory: $dir" >&2
-              return 1
-            fi
-            echo "=== Listing of $dir ===" >&2
-            ls -la "$dir" >&2
-
-            local matches=()
-            local unexpected=()
-            while IFS= read -r -d '' f; do
-              local base
-              base="$(basename "$f")"
-              if [[ "$base" == *"$ext" ]]; then
-                matches+=("$f")
-              elif [[ "$allow_helpers" == "dmg" && ( "$base" == "bundle_dmg.sh" || "$base" == *.icns ) ]]; then
-                continue
-              else
-                unexpected+=("$f")
-              fi
-            done < <(find "$dir" -maxdepth 1 -type f -print0)
-
-            if [[ "${#unexpected[@]}" -gt 0 ]]; then
-              echo "Unexpected file(s) in $dir: ${unexpected[*]}" >&2
-              return 1
-            fi
-            if [[ "${#matches[@]}" -ne 1 ]]; then
-              echo "Expected exactly 1 '*$ext' file in $dir, found ${#matches[@]}" >&2
-              return 1
-            fi
-
-            local target_file="${matches[0]}"
-            if [[ ! -s "$target_file" ]]; then
-              echo "Installer file is empty: $target_file" >&2
-              return 1
-            fi
-            local base_name
-            base_name="$(basename "$target_file")"
-            if [[ "$base_name" != *"_${APP_VERSION}_"* ]]; then
-              echo "Installer filename '$base_name' does not identify version '$APP_VERSION'" >&2
-              return 1
-            fi
-            printf '%s\n' "$target_file"
-          }
-
-          sha256_file() {
-            if command -v sha256sum >/dev/null 2>&1; then
-              sha256sum "$1" | awk '{print $1}'
-            else
-              shasum -a 256 "$1" | awk '{print $1}'
-            fi
-          }
-
-          file_size_bytes() {
-            wc -c < "$1" | tr -d '[:space:]'
-          }
-
-          staged_files=()
-          if [[ "$PLATFORM_NAME" == "ubuntu" ]]; then
-            deb_file="$(validate_single_file "$bundle_root/deb" ".deb" "none")"
-            appimage_file="$(validate_single_file "$bundle_root/appimage" ".AppImage" "none")"
-            echo "=== Built binary and deb package inspection ==="
-            file "${CARGO_TARGET_DIR}/release/chunker-gui" || true
-            dpkg-deb --field "$deb_file" Package Version Architecture || true
-            cp "$deb_file" "$appimage_file" "$stage_dir/"
-            staged_files+=("$(basename "$deb_file")" "$(basename "$appimage_file")")
-            smoke_note="Pending owner smoke test on Ubuntu (.deb) and CachyOS (.AppImage with literal trailing-space path check)."
-          else
-            if [[ -d "$bundle_root/macos" ]]; then
-              echo "=== Listing of $bundle_root/macos (kept in build dir) ==="
-              ls -la "$bundle_root/macos"
-            fi
-            dmg_file="$(validate_single_file "$bundle_root/dmg" ".dmg" "dmg")"
-            echo "=== Built binary architecture inspection ==="
-            file "${CARGO_TARGET_DIR}/release/chunker-gui" || true
-            cp "$dmg_file" "$stage_dir/"
-            staged_files+=("$(basename "$dmg_file")")
-            smoke_note="Pending owner smoke test on macOS (.dmg launch and Cmd+Q from idle and active operation)."
-          fi
-
-          : > "$stage_dir/SHA256SUMS"
-          installer_lines=""
-          for name in "${staged_files[@]}"; do
-            p="$stage_dir/$name"
-            digest="$(sha256_file "$p")"
-            size_b="$(file_size_bytes "$p")"
-            printf '%s  %s\n' "$digest" "$name" >> "$stage_dir/SHA256SUMS"
-            printf 'Validated installer: %s (%s bytes) sha256=%s\n' "$name" "$size_b" "$digest"
-            installer_lines="${installer_lines}  - ${name} (${size_b} bytes, sha256=${digest})"$'\n'
-          done
-
-          {
-            cat <<EOF
-          Status: Built for owner smoke testing only; unsigned and unnotarized for release.
-          Install and launch checks: $smoke_note
-          Commit SHA: $FULL_SHA
-          Runner label: $RUNNER_LABEL
-          Rust target triple: $RUST_TARGET
-          Rust version: $RUSTC_VERSION
-          Tauri CLI version: $TAURI_CLI_VERSION
-          Configured app version: $APP_VERSION
-          Validated installers:
-          EOF
-            printf '%s' "$installer_lines"
-          } > "$stage_dir/BUILD_RECORD.txt"
+          python -B scripts/test_validate_installers.py --native
+          python -B scripts/validate_installers.py
 
       - name: Upload validated package artifact
         uses: actions/upload-artifact@v6
