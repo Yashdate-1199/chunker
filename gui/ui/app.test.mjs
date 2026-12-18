@@ -693,6 +693,128 @@ function createFakeTauri(overrides = {}) {
   return tauri;
 }
 
+const successCases = [
+  {
+    form: 'split', key: 'bundle_path', prefix: 'Created bundle: ',
+    fallback: "Bundle created. Some characters couldn't be displayed.",
+    args: { inputPath: '/source', outputDir: '/parts', chunkSizeMib: 2 },
+  },
+  {
+    form: 'verify', key: 'bundle_path', prefix: 'Verified bundle: ',
+    fallback: "Bundle verified. Some characters couldn't be displayed.",
+    args: { bundlePath: '/check.chunks' },
+  },
+  {
+    form: 'merge', key: 'destination_path', prefix: 'Merged file: ',
+    fallback: "File restored. Some characters couldn't be displayed.",
+    args: { bundlePath: '.', outputPath: null, force: false },
+  },
+];
+
+function mountResultForm({ form, args }) {
+  const { doc, win, el } = createFakeDom();
+  const fields = {
+    'split-input-path': '/source', 'split-output-dir': '/parts', 'split-chunk-size': '2',
+    'verify-bundle-path': '/check.chunks', 'merge-bundle-path': '.', 'merge-output-path': '',
+  };
+  const calls = [];
+  let prompts = 0;
+  let reply;
+  const tauri = createFakeTauri({
+    invoke: async (command, { onProgress, ...request }) => {
+      calls.push({ command, request, onProgress });
+      return reply(onProgress);
+    },
+    ask: async () => { prompts += 1; return true; },
+  });
+  app.mountUi({ document: doc, window: win, tauri });
+  for (const [id, value] of Object.entries(fields)) el[id].value = value;
+  const submit = async (respond) => {
+    reply = respond;
+    const before = calls.length;
+    await el[`${form}-submit`].trigger('click');
+    assert.equal(prompts, 0, 'display text must never authorize an overwrite prompt');
+    assert.equal(calls.length, before + 1);
+    const call = calls[before];
+    assert.equal(call.command, `run_${form}`);
+    assert.deepEqual(call.request, args);
+    assert.ok(call.onProgress instanceof tauri.core.Channel);
+    for (const [id, value] of Object.entries(fields)) {
+      assert.equal(el[id].value, value, id);
+      assert.equal(el[id].disabled, false, id);
+    }
+    for (const id of ['split-submit', 'verify-submit', 'merge-submit']) {
+      assert.equal(el[id].disabled, false, id);
+    }
+    assert.equal(el['cancel-button'].disabled, true);
+    assert.equal(Object.hasOwn(el['status-message'], 'innerHTML'), false);
+  };
+  const success = async (result, expected, reuse = '') => {
+    let pending;
+    await submit((channel) => {
+      channel.onmessage({ current_chunk: 2, total_chunks: 3, bytes_processed: 12, total_bytes: 12 });
+      pending = [el['status-badge'].textContent, el[`${form}-submit`].disabled];
+      return result;
+    });
+    assert.deepEqual(pending, ['Finalizing', true]);
+    assert.equal(el['status-message'].textContent, expected);
+    assert.equal(el['status-badge'].textContent, 'Completed');
+    assert.equal(el['status-result-title'].textContent, 'Complete');
+    assert.equal(el['status-chunks'].textContent, '3 / 3 chunks');
+    assert.equal(el['status-bytes'].textContent, '12 bytes / 12 bytes');
+    assert.equal(el['status-percent'].textContent, '100%');
+    assert.equal(el['status-progress'].value, 100);
+    assert.equal(el['status-reuse'].textContent, reuse);
+    assert.equal(el['status-reuse'].hidden, !reuse);
+  };
+  return { el, submit, success };
+}
+
+for (const scenario of successCases) {
+  const { form, key, prefix, fallback } = scenario;
+  test(`${form} exact success takes precedence over display text`, async () => {
+    const { success } = mountResultForm(scenario);
+    for (const path of ['/normal', '  ', ' ./�/東京/<b>file</b> ']) {
+      await success({ [key]: path, display_path: '/wrong' }, prefix + path);
+    }
+  });
+
+  test(`${form} approximate success is display only`, async () => {
+    const { success } = mountResultForm(scenario);
+    const counts = form === 'split' ? { reused_chunks: 2 } : {};
+    await success(
+      { [key]: null, display_path: '/�/<b>file</b> ', ...counts },
+      `${fallback} Approximate path: /�/<b>file</b> `,
+      form === 'split' ? 'Reused chunks: 2' : '',
+    );
+    await success({ [key]: '/next' }, prefix + '/next');
+    await success({ [key]: null, display_path: '  ' }, `${fallback} Approximate path:   `);
+  });
+
+  test(`${form} malformed success keeps completion without a path`, async () => {
+    const { success } = mountResultForm(scenario);
+    for (const result of [
+      undefined, null, 42, 'text', {}, { display_path: '/wrong' },
+      { [key]: '', display_path: '/wrong' }, { [key]: 1, display_path: '/wrong' },
+      { [key]: null }, { [key]: null, display_path: null },
+      { [key]: null, display_path: '' }, { [key]: null, display_path: ['wrong'] },
+    ]) {
+      await success(result, fallback);
+    }
+  });
+}
+
+test('merge refuses overwrite consent from a display hint alone', async () => {
+  const { el, submit } = mountResultForm(successCases[2]);
+  const error = {
+    code: 'DestinationAlreadyExists', path: null, display_path: '/wrong',
+    message: 'File already exists: /�/restored.bin',
+  };
+  await submit(() => { throw error; });
+  assert.equal(el['status-badge'].textContent, 'Error');
+  assert.equal(el['status-message'].textContent, 'File already exists: /�/restored.bin');
+});
+
 test('ui submit and picker handlers preserve trailing-space paths and send null for empty optional outputs', async () => {
   const calls = [];
   const { doc, win, el } = createFakeDom();
