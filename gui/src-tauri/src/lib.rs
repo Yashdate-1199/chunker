@@ -383,6 +383,243 @@ mod merge_command {
         }
     }
 
+    #[cfg(any(windows, unix))]
+    #[test]
+    fn non_text_parent_default_merge_and_controls() {
+        non_text::run();
+    }
+
+    #[cfg(any(windows, unix))]
+    mod non_text {
+        use super::{Duration, json, session};
+        use std::fs::{self, File};
+        use std::io::{Read, Seek, Write};
+        use std::path::Path;
+        use std::process::{Child, Command};
+        use std::time::Instant;
+        use std::{env, io};
+
+        const TEST: &str = "merge_command::non_text_parent_default_merge_and_controls";
+        const KEY: &str = "CHUNKER_MERGE_NATIVE_ROOT";
+
+        struct ChildGuard(Child);
+
+        impl Drop for ChildGuard {
+            fn drop(&mut self) {
+                if !matches!(self.0.try_wait(), Ok(Some(_))) {
+                    let _ = self.0.kill();
+                    let _ = self.0.wait();
+                }
+            }
+        }
+
+        fn diagnostics(mut file: File) -> String {
+            file.rewind().unwrap();
+            let mut bytes = Vec::new();
+            file.take(32768).read_to_end(&mut bytes).unwrap();
+            String::from_utf8_lossy(&bytes).into_owned()
+        }
+
+        fn entries(path: &Path) -> usize {
+            fs::read_dir(path).unwrap().fold(0, |count, entry| {
+                entry.unwrap();
+                count + 1
+            })
+        }
+
+        pub(super) fn run() {
+            let start = Instant::now();
+            let args: Vec<_> = env::args_os().skip(1).collect();
+            let temp = env::temp_dir().canonicalize().unwrap();
+            let cwd = env::current_dir().unwrap();
+            // Only the reserved argument sequence can enter the fixture, never the key alone.
+            let reserved_token = args.iter().any(|arg| {
+                let bytes = arg.as_encoded_bytes();
+                bytes
+                    .strip_prefix(b"--skip=")
+                    .unwrap_or(bytes)
+                    .starts_with(b"a3-03-")
+            });
+            if reserved_token
+                || (args.iter().any(|a| a == "--skip") && args.iter().any(|a| a == TEST))
+            {
+                let root = cwd.canonicalize().unwrap();
+                let token = root.file_name().unwrap().to_str().unwrap();
+                assert!(token.is_ascii() && token.starts_with("a3-03-") && token.len() > 6);
+                assert!(!TEST.contains(token));
+                assert_eq!(args, ["--exact", TEST, "--skip", token]);
+                assert_eq!(env::var_os(KEY).unwrap(), root.as_os_str());
+                assert_eq!(root.parent(), Some(temp.as_path()));
+                assert!(root.to_str().is_some());
+                assert_eq!(entries(&root), 0);
+                let outcome = exercise(&root);
+                fs::write(root.join("completed"), format!("{TEST}:{token}:{outcome}")).unwrap();
+                return;
+            }
+
+            let mut builder = tempfile::Builder::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                builder.permissions(fs::Permissions::from_mode(0o700));
+            }
+            let dir = builder.prefix("a3-03-").tempdir_in(&temp).unwrap();
+            let root = dir.path().canonicalize().unwrap();
+            let token = root.file_name().unwrap().to_str().unwrap();
+            assert!(token.is_ascii() && !token.is_empty() && !TEST.contains(token));
+            assert_eq!(root.parent(), Some(temp.as_path()));
+            assert!(root.to_str().is_some());
+            assert_eq!(entries(&root), 0);
+            let stdout = tempfile::tempfile().unwrap();
+            let stderr = tempfile::tempfile().unwrap();
+            let mut child = ChildGuard(
+                Command::new(env::current_exe().unwrap())
+                    .args(["--exact", TEST, "--skip", token])
+                    .env(KEY, &root)
+                    .current_dir(&root)
+                    .stdout(stdout.try_clone().unwrap())
+                    .stderr(stderr.try_clone().unwrap())
+                    .spawn()
+                    .unwrap(),
+            );
+            let status = loop {
+                assert!(
+                    start.elapsed() < Duration::from_secs(60),
+                    "{TEST} timed out"
+                );
+                if let Some(status) = child.0.try_wait().unwrap() {
+                    break status;
+                }
+                std::thread::yield_now();
+            };
+            let out = diagnostics(stdout);
+            let err = diagnostics(stderr);
+            assert_eq!(env::current_dir().unwrap().as_os_str(), cwd.as_os_str());
+            assert!(
+                status.success()
+                    && out.contains(&format!("test {TEST} ... ok"))
+                    && out.contains("test result: ok. 1 passed; 0 failed; 0 ignored;"),
+                "{status}\n{out}\n{err}"
+            );
+            let marker = diagnostics(File::open(root.join("completed")).unwrap());
+            #[cfg(target_os = "macos")]
+            if marker == format!("{TEST}:{token}:unavailable-92") {
+                writeln!(
+                    io::stderr(),
+                    "{marker}: macOS refused the native directory; disk scenario unavailable"
+                )
+                .unwrap();
+                return;
+            }
+            assert_eq!(marker, format!("{TEST}:{token}:complete"));
+            writeln!(io::stderr(), "{marker} {err}").unwrap();
+        }
+
+        fn check_file(path: &Path, expected: &[u8]) {
+            let mut bytes = Vec::new();
+            File::open(path)
+                .unwrap()
+                .take(expected.len() as u64 + 1)
+                .read_to_end(&mut bytes)
+                .unwrap();
+            assert_eq!(bytes, expected, "{path:?}");
+        }
+
+        fn exercise(root: &Path) -> &'static str {
+            let mut name = std::ffi::OsString::from("parent-");
+            #[cfg(windows)]
+            {
+                use std::os::windows::ffi::OsStringExt;
+                name.push(std::ffi::OsString::from_wide(&[0xd800]));
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::ffi::OsStrExt;
+                name.push(std::ffi::OsStr::from_bytes(&[0xff]));
+            }
+            let native = root.join(name);
+            let literal = root.join("parent-�");
+            assert!(native.to_str().is_none());
+            if let Err(error) = fs::create_dir(&native) {
+                #[cfg(target_os = "macos")]
+                if error.raw_os_error() == Some(92) {
+                    return "unavailable-92";
+                }
+                panic!("creating native parent: {error}");
+            }
+            fs::create_dir(&literal).unwrap();
+            assert_ne!(
+                native.canonicalize().unwrap(),
+                literal.canonicalize().unwrap()
+            );
+            let source = root.join("file.bin");
+            let explicit = root.join("explicit.bin");
+            fs::write(&source, b"NEW").unwrap();
+            let bundle = chunker_core::split_file(&source, &native, 1 << 20, None, |_| {})
+                .unwrap()
+                .bundle_path;
+            assert_eq!(
+                bundle.as_os_str(),
+                native.join("file.bin.chunks").as_os_str()
+            );
+            env::set_current_dir(&bundle).unwrap();
+            let resolved = Path::new(".").canonicalize().unwrap();
+            assert_eq!(resolved, bundle);
+            let destination = resolved.parent().unwrap().join("file.bin");
+            let display = literal.join("file.bin");
+            assert_eq!(destination.to_string_lossy(), display.to_str().unwrap());
+            assert!(!destination.try_exists().unwrap() && !explicit.try_exists().unwrap());
+            assert_eq!(entries(&literal), 0);
+            check_file(&source, b"NEW");
+            check_file(&bundle.join("part-0000.chk"), b"NEW");
+            let send = session();
+            let merge = |output: Option<&Path>, channel: u32| {
+                let reply = send(json!({
+                    "bundlePath": ".", "outputPath": output, "force": false,
+                    "onProgress": format!("__CHANNEL__:{channel}")
+                }));
+                assert_eq!(entries(&literal), 0);
+                reply
+            };
+            let progress = |channel| {
+                [json!([channel, 0, {"operation":"Merge","current_chunk":0,
+                "total_chunks":1,"bytes_processed":3,"total_bytes":3}])]
+            };
+            let (first, events) = merge(None, 1);
+            check_file(&destination, b"NEW");
+            assert!(!explicit.try_exists().unwrap());
+            assert_eq!(events, progress(1));
+            assert_eq!(
+                first,
+                Ok(json!({"destination_path":null, "display_path":display})),
+                "default Merge response after checking restored NEW bytes and empty sibling"
+            );
+
+            fs::write(&destination, b"KEEP").unwrap();
+            let (second, events) = merge(None, 2);
+            assert!(events.is_empty());
+            assert_eq!(
+                second,
+                Err(json!({"code":"DestinationAlreadyExists", "path":null,
+                "message":format!("File already exists: {}", display.display())}))
+            );
+            check_file(&destination, b"KEEP");
+            assert!(!explicit.try_exists().unwrap());
+
+            let (third, events) = merge(Some(&explicit), 3);
+            assert_eq!(third, Ok(json!({"destination_path":explicit})));
+            assert_eq!(events, progress(3));
+            check_file(&explicit, b"NEW");
+            check_file(&destination, b"KEEP");
+            check_file(&source, b"NEW");
+            chunker_core::verify_bundle(&bundle, None, |_| {}).unwrap();
+            assert_eq!(entries(&bundle), 2);
+            assert_eq!(entries(&native), 2);
+            assert_eq!(entries(root), 4);
+            "complete"
+        }
+    }
+
     #[cfg(windows)]
     #[test]
     fn drive_relative_split() {

@@ -255,6 +255,19 @@
     }
   }
 
+  function successMessage(result, key, label, completed) {
+    const exact = result?.[key];
+    if (typeof exact === 'string' && exact.length > 0) {
+      return `${label}: ${exact}`;
+    }
+    const message = `${completed}. Some characters couldn't be displayed.`;
+    const hint = result?.display_path;
+    if (exact === null && typeof hint === 'string' && hint.length > 0) {
+      return `${message} Approximate path: ${hint}`;
+    }
+    return message;
+  }
+
   async function executeMergeWithConsent({
     bundlePath,
     outputPath,
@@ -1179,8 +1192,8 @@
           onProgress: makeProgressChannel(),
         });
         statusState.phase = 'success';
-        statusState.detail = `Created bundle: ${res.bundle_path}`;
-        statusState.reusedChunks = res.reused_chunks || 0;
+        statusState.detail = successMessage(res, 'bundle_path', 'Created bundle', 'Bundle created');
+        statusState.reusedChunks = res?.reused_chunks || 0;
         renderStatus();
         revealStatusTarget(el.statusResult);
       } catch (err) {
@@ -1215,7 +1228,7 @@
           onProgress: makeProgressChannel(),
         });
         statusState.phase = 'success';
-        statusState.detail = `Verified bundle: ${res.bundle_path}`;
+        statusState.detail = successMessage(res, 'bundle_path', 'Verified bundle', 'Bundle verified');
         renderStatus();
         revealStatusTarget(el.statusResult);
       } catch (err) {
@@ -1259,7 +1272,9 @@
 
       if (outcome.status === 'ok') {
         statusState.phase = 'success';
-        statusState.detail = `Merged file: ${outcome.result.destination_path}`;
+        statusState.detail = successMessage(
+          outcome.result, 'destination_path', 'Merged file', 'File restored',
+        );
         renderStatus();
         revealStatusTarget(el.statusResult);
       } else if (outcome.status === 'shutdown') {

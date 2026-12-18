@@ -65,20 +65,64 @@ impl From<&ProgressEvent> for ProgressPayload {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SplitResult {
     pub bundle_path: PathBuf,
     pub reused_chunks: usize,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifyResult {
     pub bundle_path: PathBuf,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MergeResult {
     pub destination_path: PathBuf,
+}
+
+// Only the exact field can identify a file. A lossy spelling is for display only.
+fn serialize_success<S: serde::Serializer>(
+    serializer: S,
+    key: &'static str,
+    path: &Path,
+    reused_chunks: Option<usize>,
+) -> Result<S::Ok, S::Error> {
+    use serde::ser::SerializeMap;
+
+    let exact = path.to_str();
+    let mut result = serializer.serialize_map(None)?;
+    result.serialize_entry(key, &exact)?;
+    if let Some(count) = reused_chunks {
+        result.serialize_entry("reused_chunks", &count)?;
+    }
+    if exact.is_none() {
+        result.serialize_entry("display_path", &path.to_string_lossy())?;
+    }
+    result.end()
+}
+
+impl Serialize for SplitResult {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serialize_success(
+            serializer,
+            "bundle_path",
+            &self.bundle_path,
+            Some(self.reused_chunks),
+        )
+    }
+}
+
+impl Serialize for VerifyResult {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serialize_success(serializer, "bundle_path", &self.bundle_path, None)
+    }
+}
+
+impl Serialize for MergeResult {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serialize_success(serializer, "destination_path", &self.destination_path, None)
+    }
 }
 
 pub trait ProgressSink {
@@ -476,6 +520,118 @@ mod tests {
     };
 
     const ONE_MIB: usize = 1024 * 1024;
+
+    fn check_success_json(result: &impl serde::Serialize, expected: serde_json::Value) {
+        let direct = serde_json::to_value(result);
+        let wire = serde_json::to_string(result);
+        assert!(
+            direct.is_ok() && wire.is_ok(),
+            "value: {direct:?}, wire: {wire:?}"
+        );
+        assert_eq!(direct.unwrap(), expected);
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&wire.unwrap()).unwrap(),
+            expected
+        );
+    }
+
+    #[test]
+    fn exact_success_paths_preserve_spelling_and_keys() {
+        use serde_json::json;
+        for text in ["a", " ./東京/résumé ", "parent-�/file"] {
+            let path = PathBuf::from(text);
+            for reused_chunks in [0, 3] {
+                let split = SplitResult {
+                    bundle_path: path.clone(),
+                    reused_chunks,
+                };
+                check_success_json(
+                    &split,
+                    json!({"bundle_path": text, "reused_chunks": reused_chunks}),
+                );
+                assert_eq!(split.bundle_path.as_os_str(), text);
+            }
+            let verify = VerifyResult {
+                bundle_path: path.clone(),
+            };
+            check_success_json(&verify, json!({"bundle_path": text}));
+            assert_eq!(verify.bundle_path.as_os_str(), text);
+            let merge = MergeResult {
+                destination_path: path,
+            };
+            check_success_json(&merge, json!({"destination_path": text}));
+            assert_eq!(merge.destination_path.as_os_str(), text);
+        }
+    }
+
+    #[cfg(any(windows, unix))]
+    fn non_text_path() -> PathBuf {
+        #[cfg(windows)]
+        let native = {
+            use std::os::windows::ffi::OsStringExt;
+            let units: Vec<_> = "parent-"
+                .encode_utf16()
+                .chain([0xd800])
+                .chain("/file".encode_utf16())
+                .collect();
+            std::ffi::OsString::from_wide(&units)
+        };
+        #[cfg(unix)]
+        let native = {
+            use std::os::unix::ffi::OsStringExt;
+            std::ffi::OsString::from_vec(b"parent-\xff/file".to_vec())
+        };
+        assert!(native.to_str().is_none());
+        assert_ne!(native, "parent-�/file");
+        native.into()
+    }
+
+    #[cfg(any(windows, unix))]
+    #[test]
+    fn split_non_text_success_preserves_reuse() {
+        let path = non_text_path();
+        for reused_chunks in [3, 0] {
+            let result = SplitResult {
+                bundle_path: path.clone(),
+                reused_chunks,
+            };
+            check_success_json(
+                &result,
+                serde_json::json!({
+                    "bundle_path": null, "display_path": "parent-�/file", "reused_chunks": reused_chunks
+                }),
+            );
+            assert_eq!(result.bundle_path.as_os_str(), path.as_os_str());
+        }
+    }
+
+    #[cfg(any(windows, unix))]
+    #[test]
+    fn verify_non_text_success_separates_display_path() {
+        let path = non_text_path();
+        let result = VerifyResult {
+            bundle_path: path.clone(),
+        };
+        check_success_json(
+            &result,
+            serde_json::json!({"bundle_path": null, "display_path": "parent-�/file"}),
+        );
+        assert_eq!(result.bundle_path.as_os_str(), path.as_os_str());
+    }
+
+    #[cfg(any(windows, unix))]
+    #[test]
+    fn merge_non_text_success_separates_display_path() {
+        let path = non_text_path();
+        let result = MergeResult {
+            destination_path: path.clone(),
+        };
+        check_success_json(
+            &result,
+            serde_json::json!({"destination_path": null, "display_path": "parent-�/file"}),
+        );
+        assert_eq!(result.destination_path.as_os_str(), path.as_os_str());
+    }
 
     fn assert_send_sync_static<T: Send + Sync + 'static>() {}
 
