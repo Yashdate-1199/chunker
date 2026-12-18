@@ -10,6 +10,22 @@ fn dummy_hash(byte: u8) -> String {
     format!("{:02x}", byte).repeat(32)
 }
 
+#[test]
+fn drive_relative_names_are_invalid_in_manifests() {
+    let mut manifest = create_valid_manifest();
+    validate_manifest(&manifest).unwrap();
+    for name in ["D:hello.bin", "d:hello.bin"] {
+        manifest.original_file.name = name.into();
+        let err = validate_manifest(&manifest).unwrap_err();
+        let reason = format!("Filename '{name}' contains illegal or control characters");
+        assert_eq!(
+            err.to_string(),
+            format!("Invalid or unsafe filename: {reason}")
+        );
+        assert!(matches!(err, ChunkerError::InvalidFilename(s) if s == reason));
+    }
+}
+
 fn create_valid_manifest() -> Manifest {
     Manifest {
         version: 1,

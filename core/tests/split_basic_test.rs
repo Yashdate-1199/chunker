@@ -12,6 +12,35 @@ use chunker_core::progress::ProgressEvent;
 use chunker_core::split::{SplitSummary, split_file, split_with_reader_unstable};
 use chunker_core::{BUFFER_SIZE, MIN_CHUNK_SIZE};
 
+#[test]
+fn drive_relative_names_are_invalid_for_readers() {
+    let temp = common::make_temp_dir();
+    for name in ["D:hello.bin", "d:hello.bin"] {
+        let cancel = Arc::new(AtomicBool::new(true));
+        let mut reader = common::BoundedReader::new(Cursor::new(b"x"), 2);
+        let mut progress = 0;
+        let err = split_with_reader_unstable(
+            &mut reader,
+            name,
+            1,
+            1,
+            1,
+            temp.path(),
+            Some(&cancel),
+            |_| progress += 1,
+        )
+        .unwrap_err();
+        assert_eq!((reader.calls(), progress), (0, 0));
+        assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 0);
+        let reason = format!("Filename '{name}' contains illegal or control characters");
+        assert_eq!(
+            err.to_string(),
+            format!("Invalid or unsafe filename: {reason}")
+        );
+        assert!(matches!(err, ChunkerError::InvalidFilename(s) if s == reason));
+    }
+}
+
 mod folder_spelling {
     use super::*;
     use chunker_core::{merge_bundle, verify_bundle};
@@ -54,6 +83,212 @@ mod folder_spelling {
                 (entry.file_name(), node)
             })
             .collect()
+    }
+
+    #[cfg(windows)]
+    mod drive_relative {
+        use super::*;
+        use std::process::{Command, Stdio};
+        use std::time::{Duration, Instant};
+
+        // Only the exact child test can use the parent's newly prepared fixture.
+        fn isolated(case: &str, name: &str, data: &[u8], check: impl FnOnce(&Path, char)) {
+            const KEY: &str = "CHUNKER_CORE_DRIVE_FIXTURE";
+            let test = format!("folder_spelling::drive_relative::{case}");
+            if let Some(expected) = std::env::var_os(KEY) {
+                assert_eq!(
+                    std::env::args().skip(1).collect::<Vec<_>>(),
+                    ["--exact", &test]
+                );
+                let root = std::env::current_dir().unwrap().canonicalize().unwrap();
+                assert_eq!(root.as_os_str(), expected);
+                assert_eq!(
+                    root.parent().unwrap(),
+                    std::env::temp_dir().canonicalize().unwrap()
+                );
+                assert!(
+                    root.file_name()
+                        .unwrap()
+                        .to_str()
+                        .unwrap()
+                        .starts_with("chunker-core-")
+                );
+                let Some(std::path::Component::Prefix(prefix)) = root.components().next() else {
+                    panic!("missing drive")
+                };
+                let std::path::Prefix::VerbatimDisk(drive) = prefix.kind() else {
+                    panic!("expected a local fixture")
+                };
+                let drive = char::from(drive);
+                assert_eq!(
+                    Path::new(&format!("{drive}:{name}"))
+                        .canonicalize()
+                        .unwrap(),
+                    root.join(name)
+                );
+                assert_eq!(read_file_content(&root.join(name)), data);
+                assert_eq!(snapshot(&root).len(), 1);
+                check(&root, drive);
+                return;
+            }
+            let tmp = tempfile::Builder::new()
+                .prefix("chunker-core-")
+                .tempdir()
+                .unwrap();
+            fs::write(tmp.path().join(name), data).unwrap();
+            let mut child = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", &test])
+                .env(KEY, tmp.path().canonicalize().unwrap())
+                .current_dir(tmp.path())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let start = Instant::now();
+            while child.try_wait().unwrap().is_none() {
+                if start.elapsed() > Duration::from_secs(30) {
+                    child.kill().unwrap();
+                    child.wait().unwrap();
+                    panic!("{test} timed out");
+                }
+                std::thread::yield_now();
+            }
+            let result = child.wait_with_output().unwrap();
+            let text = String::from_utf8(result.stdout).unwrap();
+            assert!(
+                result.status.success(),
+                "{text} {}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+            assert!(
+                text.contains(&format!("test {test} ... ok"))
+                    && text.contains("1 passed; 0 failed"),
+                "{text}"
+            );
+        }
+
+        fn round_trip(case: &str, name: &str, explicit: bool, lower: bool, bytes: &[u8]) {
+            isolated(case, name, bytes, |root, drive| {
+                let letter = if lower {
+                    drive.to_ascii_lowercase()
+                } else {
+                    drive
+                };
+                let input = PathBuf::from(format!("{letter}:{name}"));
+                let (parent, spelling, location) = if explicit {
+                    fs::create_dir("out").unwrap();
+                    (
+                        Path::new("out"),
+                        format!(r"out\{name}.chunks"),
+                        root.join("out"),
+                    )
+                } else {
+                    (
+                        input.parent().unwrap(),
+                        format!("{letter}:{name}.chunks"),
+                        root.to_owned(),
+                    )
+                };
+                assert_eq!(parent.canonicalize().unwrap(), location);
+                let bundle = location.join(format!("{name}.chunks"));
+                for attempt in 0..2 {
+                    let mut progress = 0;
+                    let summary =
+                        split_file(&input, parent, MIN_CHUNK_SIZE, None, |_| progress += 1)
+                            .unwrap();
+                    let chunks = usize::from(!bytes.is_empty());
+                    assert_eq!(summary.bundle_path.as_os_str(), spelling.as_str());
+                    assert_eq!(summary.reused_chunks, attempt * chunks);
+                    assert_eq!(progress, chunks);
+                    assert_eq!(summary.bundle_path.canonicalize().unwrap(), bundle);
+                    assert_eq!(read_file_content(&root.join(name)), bytes);
+                    let manifest = load_manifest(&bundle).unwrap();
+                    assert_eq!(manifest.original_file.name, name);
+                    assert_eq!(manifest.original_file.size_bytes, bytes.len() as u64);
+                    assert_eq!(
+                        manifest.original_file.blake3,
+                        blake3::hash(bytes).to_hex().as_str()
+                    );
+                    assert_eq!(manifest.total_chunks, chunks);
+                    assert_eq!(manifest.chunks.len(), chunks);
+                    assert_eq!(snapshot(root).len(), 2);
+                    if explicit {
+                        assert_eq!(snapshot(&location).len(), 1);
+                    }
+                    assert_eq!(snapshot(&bundle).len(), 1 + chunks);
+                    if chunks == 1 {
+                        assert_eq!(read_file_content(&bundle.join("part-0000.chk")), bytes);
+                    }
+                    verify_bundle(&summary.bundle_path, None, |_| {}).unwrap();
+                }
+            });
+        }
+
+        #[test]
+        fn default_output() {
+            round_trip("default_output", "hello.bin", false, false, b"test");
+        }
+
+        #[test]
+        fn explicit_output() {
+            round_trip("explicit_output", "hello.bin", true, false, b"test");
+        }
+
+        #[test]
+        fn lowercase_unicode() {
+            round_trip("lowercase_unicode", "résumé 1.tar.gz", false, true, b"test");
+        }
+
+        #[test]
+        fn empty_file() {
+            round_trip("empty_file", "empty.bin", false, false, b"");
+        }
+
+        #[test]
+        fn error_order() {
+            isolated("error_order", "hello.bin", b"test", |root, drive| {
+                fs::create_dir("folder").unwrap();
+                let before = snapshot(root);
+                let fail = |tail: &str, size, cancelled| {
+                    let token = Arc::new(AtomicBool::new(cancelled));
+                    let mut progress = 0;
+                    let input = PathBuf::from(format!("{drive}:{tail}"));
+                    let err = split_file(&input, root, size, Some(&token), |_| progress += 1)
+                        .unwrap_err();
+                    assert_eq!(progress, 0);
+                    assert_eq!(snapshot(root), before);
+                    err
+                };
+                let err = fail("bad?", MIN_CHUNK_SIZE - 1, true);
+                let reason = "chunk size 1048575 is below MIN_CHUNK_SIZE (1048576)";
+                assert_eq!(err.to_string(), format!("Invalid argument: {reason}"));
+                assert!(matches!(err, ChunkerError::InvalidArgument(s) if s == reason));
+                let err = fail("bad?", MIN_CHUNK_SIZE, true);
+                let reason =
+                    format!("Filename '{drive}:bad?' contains illegal or control characters");
+                assert_eq!(
+                    err.to_string(),
+                    format!("Invalid or unsafe filename: {reason}")
+                );
+                assert!(matches!(err, ChunkerError::InvalidFilename(s) if s == reason));
+                for name in ["hello.bin", "missing.bin"] {
+                    let err = fail(name, MIN_CHUNK_SIZE, true);
+                    assert_eq!(err.to_string(), "Operation cancelled by user");
+                    assert!(matches!(err, ChunkerError::Cancelled));
+                }
+                let expected = fs::metadata(root.join("missing.bin")).unwrap_err();
+                assert_eq!(expected.kind(), ErrorKind::NotFound);
+                let err = fail("missing.bin", MIN_CHUNK_SIZE, false);
+                assert_eq!(err.to_string(), format!("I/O error: {expected}"));
+                assert!(
+                    matches!(err, ChunkerError::Io(e) if e.kind() == ErrorKind::NotFound && e.raw_os_error() == expected.raw_os_error())
+                );
+                let err = fail("folder", MIN_CHUNK_SIZE, false);
+                let reason = format!("Split input must be a regular file: {drive}:folder");
+                assert_eq!(err.to_string(), format!("Invalid argument: {reason}"));
+                assert!(matches!(err, ChunkerError::InvalidArgument(s) if s == reason));
+            });
+        }
     }
 
     fn source(root: &Path, sub: &str, name: &str, data: &[u8]) -> PathBuf {
