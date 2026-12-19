@@ -9,7 +9,7 @@ use std::sync::atomic::AtomicBool;
 use crate::error::ChunkerError;
 use crate::fs_utils::{
     check_free_space, clean_orphan_chunks_with_entries_unstable,
-    clean_stale_tmp_files_with_entries_unstable, parse_canonical_chunk_index,
+    clean_stale_tmp_files_with_entries_unstable, is_stale_tmp_name, parse_canonical_chunk_index,
 };
 use crate::guard::TmpFileGuard;
 use crate::manifest::{
@@ -21,6 +21,8 @@ use crate::progress::{OperationKind, ProgressEvent};
 use crate::security::{extract_filename, make_tmp_path, safe_parent, validate_plain_filename};
 use crate::stream::{is_cancelled, read_retrying_unstable};
 use crate::{BUFFER_SIZE, MIN_CHUNK_SIZE};
+
+mod identity;
 
 /// Reads until `buf` is completely filled or EOF is reached, retrying on `ErrorKind::Interrupted`.
 /// Returns the total number of bytes read.
@@ -99,14 +101,16 @@ fn split_file_with_io(
     }
 
     // The opened file can differ from the path target we just checked.
-    let mut file = open(input_path)?;
+    let file = open(input_path)?;
     let metadata = inspect(&file)?;
     if !metadata.is_file() {
         return Err(not_regular());
     }
 
-    split_with_reader_unstable(
-        &mut file,
+    // Read and identify the same open file, even if the supplied name is an alias.
+    split_with_reader_and_limit(
+        &mut &file,
+        Some(&file),
         &original_filename,
         metadata.len(),
         chunk_size,
@@ -114,6 +118,9 @@ fn split_file_with_io(
         output_dir,
         cancel_token,
         on_progress,
+        MAX_MANIFEST_BYTES,
+        clean_fresh_orphans,
+        &mut Disk,
     )
 }
 
@@ -138,6 +145,7 @@ where
 {
     split_with_reader_and_limit(
         reader,
+        None,
         original_filename,
         expected_size,
         chunk_size,
@@ -176,8 +184,24 @@ trait SplitIo {
         fs::create_dir(path)
     }
 
-    fn bundle_entries(&mut self, dir: &Path) -> io::Result<fs::ReadDir> {
+    fn bundle_entries(
+        &mut self,
+        dir: &Path,
+    ) -> io::Result<impl Iterator<Item = io::Result<fs::DirEntry>>> {
         fs::read_dir(dir)
+    }
+
+    fn ordinary_temp(&mut self, path: &Path) -> io::Result<bool> {
+        let meta = fs::symlink_metadata(path)?;
+        Ok(meta.is_file() && !linked(&meta))
+    }
+
+    fn source_id(&mut self, file: &File) -> io::Result<identity::FileId> {
+        identity::source(file)
+    }
+
+    fn member_id(&mut self, path: &Path) -> io::Result<identity::FileId> {
+        identity::member(path)
     }
 
     fn create_stage(&mut self, path: &Path) -> io::Result<()> {
@@ -362,6 +386,7 @@ struct Members {
 fn inspect_bundle(
     dir: &Path,
     total: usize,
+    source: Option<&File>,
     ops: &mut impl SplitIo,
 ) -> Result<Members, ChunkerError> {
     ensure_bundle(dir, ops)?;
@@ -373,8 +398,8 @@ fn inspect_bundle(
         let Ok(name) = entry.file_name().into_string() else {
             continue;
         };
-        if name.ends_with(".tmp") {
-            temps.push(Ok(entry.path()));
+        if is_stale_tmp_name(&name) {
+            temps.push(entry.path());
         } else if name.eq_ignore_ascii_case("manifest.json") {
             exact.insert(name);
         } else if let Some(index) = parse_canonical_chunk_index(&name.to_ascii_lowercase()) {
@@ -409,11 +434,55 @@ fn inspect_bundle(
         }
     }
     let members = Members { manifest, chunks };
-    clean_stale_tmp_files_with_entries_unstable(temps, |path| {
-        let meta = fs::symlink_metadata(path)?;
-        Ok(meta.is_file() && !linked(&meta))
+    if let Some(file) = source {
+        temps = check_source(file, dir, &members, temps, ops)?;
+    }
+    clean_stale_tmp_files_with_entries_unstable(temps.into_iter().map(Ok), |path| {
+        ops.ordinary_temp(path)
     })?;
     Ok(members)
+}
+
+// Finish selection before checking identity. Only a temp missing at selection
+// can be omitted; a failed identity lookup must never become a cleanup skip.
+fn check_source(
+    file: &File,
+    dir: &Path,
+    members: &Members,
+    temps: Vec<PathBuf>,
+    ops: &mut impl SplitIo,
+) -> Result<Vec<PathBuf>, ChunkerError> {
+    let mut eligible = Vec::new();
+    for path in temps {
+        match ops.ordinary_temp(&path) {
+            Ok(true) => eligible.push(path),
+            Ok(false) => {}
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    if !members.manifest && members.chunks.is_empty() && eligible.is_empty() {
+        return Ok(eligible);
+    }
+    let source = ops.source_id(file)?;
+    let mut compare = |path: &Path| -> Result<(), ChunkerError> {
+        if ops.member_id(path)? == source {
+            return Err(ChunkerError::InvalidArgument(
+                "Split input is also a file managed by the output bundle. Choose a different output folder.".into(),
+            ));
+        }
+        Ok(())
+    };
+    if members.manifest {
+        compare(&dir.join("manifest.json"))?;
+    }
+    for &index in members.chunks.keys() {
+        compare(&dir.join(canonical_chunk_filename(index)))?;
+    }
+    for path in &eligible {
+        compare(path)?;
+    }
+    Ok(eligible)
 }
 
 fn clean_fresh_orphans(dir: &Path, start: usize) -> Result<(), ChunkerError> {
@@ -519,6 +588,7 @@ fn install(
 #[allow(clippy::too_many_arguments)]
 fn split_with_reader_and_limit<R: Read + Seek, F>(
     reader: &mut R,
+    source: Option<&File>,
     original_filename: &str,
     expected_size: u64,
     chunk_size: u64,
@@ -560,7 +630,7 @@ where
     let bundle_dir = output_dir.join(format!("{}.chunks", original_filename));
     let total_chunks = usize::try_from(expected_size.div_ceil(chunk_size))
         .map_err(|_| ChunkerError::InvalidArgument("Total chunks exceeds usize capacity".into()))?;
-    let members = inspect_bundle(&bundle_dir, total_chunks, ops)?;
+    let members = inspect_bundle(&bundle_dir, total_chunks, source, ops)?;
     let replacing = members.manifest || !members.chunks.is_empty();
 
     if expected_size == 0 && !replacing {
@@ -999,6 +1069,290 @@ mod tests {
         assert_eq!(err.to_string(), "Operation cancelled by user");
     }
 
+    mod source_protection {
+        use super::*;
+
+        const MESSAGE: &str = "Split input is also a file managed by the output bundle. Choose a different output folder.";
+
+        const FIRST: &str = "part-0009.chk.tmp";
+        const SECOND: &str = "part-0008.chk.tmp";
+        const LAST: &str = "manifest.json.tmp";
+
+        #[derive(Default)]
+        struct Probe {
+            calls: Vec<String>,
+            fail: &'static str,
+            error: Option<io::Error>,
+            cancel: Option<Arc<AtomicBool>>,
+        }
+
+        impl Probe {
+            fn record(&mut self, phase: &str, path: &Path) -> io::Result<()> {
+                let name = path.file_name().unwrap().to_str().unwrap();
+                assert!(self.calls.len() < 20, "unexpected repeated inspection");
+                let event = format!("{phase}:{name}");
+                let fail = event == self.fail;
+                self.calls.push(event);
+                if let Some(token) = &self.cancel {
+                    token.store(true, Ordering::Relaxed);
+                }
+                if fail {
+                    return Err(self.error.take().unwrap());
+                }
+                Ok(())
+            }
+        }
+
+        impl SplitIo for Probe {
+            fn bundle_entries(
+                &mut self,
+                dir: &Path,
+            ) -> io::Result<impl Iterator<Item = io::Result<fs::DirEntry>>> {
+                let mut entries = fs::read_dir(dir)?.collect::<io::Result<Vec<_>>>()?;
+                entries.sort_by_key(|e| std::cmp::Reverse(e.file_name()));
+                Ok(entries.into_iter().map(Ok))
+            }
+
+            fn ordinary_temp(&mut self, path: &Path) -> io::Result<bool> {
+                let phase = if self.calls.iter().any(|c| c == "id:source") {
+                    "recheck"
+                } else {
+                    "select"
+                };
+                self.record(phase, path)?;
+                Disk.ordinary_temp(path)
+            }
+
+            fn source_id(&mut self, file: &File) -> io::Result<identity::FileId> {
+                self.record("id", Path::new("source"))?;
+                identity::source(file)
+            }
+
+            fn member_id(&mut self, path: &Path) -> io::Result<identity::FileId> {
+                self.record("id", path)?;
+                identity::member(path)
+            }
+
+            fn open(&mut self, _: &Path) -> io::Result<File> {
+                panic!("candidate opened")
+            }
+            fn space(&mut self, _: &Path, _: u64, _: u64, _: u64) -> Result<(), ChunkerError> {
+                panic!("space checked")
+            }
+            fn create_stage(&mut self, _: &Path) -> io::Result<()> {
+                panic!("stage created")
+            }
+            fn remove(&mut self, _: &Path) -> io::Result<()> {
+                panic!("member removed")
+            }
+            fn rename(&mut self, _: &Path, _: &Path) -> io::Result<()> {
+                panic!("member renamed")
+            }
+        }
+
+        fn refusal(fail: &'static str, kind: Option<ErrorKind>, expected: &[&str]) {
+            let tmp = tempfile::tempdir().unwrap();
+            let dir = tmp.path().join("source.chunks");
+            fs::create_dir(&dir).unwrap();
+            for name in [
+                "manifest.json",
+                "part-0000.chk",
+                "part-10000.chk",
+                FIRST,
+                SECOND,
+                LAST,
+            ] {
+                fs::write(dir.join(name), b"data").unwrap();
+            }
+            let source = File::open(dir.join(SECOND)).unwrap();
+            let before = files(&dir);
+            let token = Arc::new(AtomicBool::new(false));
+            let make_error = |k| {
+                if k == ErrorKind::NotFound {
+                    File::open(tmp.path().join("missing")).unwrap_err()
+                } else {
+                    io::Error::new(k, "injected lookup")
+                }
+            };
+            let mut probe = Probe {
+                fail,
+                error: kind.map(make_error),
+                cancel: Some(token.clone()),
+                ..Probe::default()
+            };
+            let error = split_with_reader_and_limit(
+                &mut ZeroIoPanicReader,
+                Some(&source),
+                "source",
+                4,
+                4,
+                2,
+                tmp.path(),
+                Some(&token),
+                |_| panic!("progress"),
+                MAX_MANIFEST_BYTES,
+                |_, _| panic!("orphan cleanup"),
+                &mut probe,
+            )
+            .unwrap_err();
+            assert_eq!(files(&dir), before);
+            assert_eq!(probe.calls, expected);
+            assert!(token.load(Ordering::Relaxed));
+            if let Some(k) = kind {
+                let cause = make_error(k);
+                assert_eq!(error.to_string(), format!("I/O error: {cause}"));
+                assert!(
+                    matches!(error,ChunkerError::Io(e) if e.kind()==k && e.raw_os_error()==cause.raw_os_error())
+                );
+            } else {
+                assert_eq!(error.to_string(), format!("Invalid argument: {MESSAGE}"));
+                assert!(matches!(error,ChunkerError::InvalidArgument(s) if s==MESSAGE));
+            }
+        }
+
+        const ORDER: &[&str] = &[
+            "select:part-0009.chk.tmp",
+            "select:part-0008.chk.tmp",
+            "select:manifest.json.tmp",
+            "id:source",
+            "id:manifest.json",
+            "id:part-0000.chk",
+            "id:part-10000.chk",
+            "id:part-0009.chk.tmp",
+            "id:part-0008.chk.tmp",
+        ];
+
+        #[test]
+        fn late_conflict_precedes_cleanup_and_cancellation() {
+            refusal("", None, ORDER);
+        }
+
+        #[test]
+        fn missing_selected_temp_stops_before_cleanup() {
+            refusal("id:part-0008.chk.tmp", Some(ErrorKind::NotFound), ORDER);
+        }
+
+        #[test]
+        fn inspection_source_and_member_errors_stop_immediately() {
+            for stop in [2, 4, 5, 6, 7, 9] {
+                refusal(
+                    ORDER[stop - 1],
+                    Some(ErrorKind::PermissionDenied),
+                    &ORDER[..stop],
+                );
+            }
+        }
+
+        #[test]
+        fn initial_absence_omits_temp_and_cleanup_absence_skips_it() {
+            for (fail, expected) in [
+                (
+                    "select:part-0009.chk.tmp",
+                    vec![
+                        "select:part-0009.chk.tmp",
+                        "select:part-0008.chk.tmp",
+                        "id:source",
+                        "id:part-0008.chk.tmp",
+                        "recheck:part-0008.chk.tmp",
+                    ],
+                ),
+                (
+                    "recheck:part-0009.chk.tmp",
+                    vec![
+                        "select:part-0009.chk.tmp",
+                        "select:part-0008.chk.tmp",
+                        "id:source",
+                        "id:part-0009.chk.tmp",
+                        "id:part-0008.chk.tmp",
+                        "recheck:part-0009.chk.tmp",
+                        "recheck:part-0008.chk.tmp",
+                    ],
+                ),
+            ] {
+                let tmp = tempfile::tempdir().unwrap();
+                let dir = tmp.path();
+                fs::write(dir.join(FIRST), b"keep").unwrap();
+                fs::write(dir.join(SECOND), b"remove").unwrap();
+                let source = File::create_new(dir.join("input")).unwrap();
+                let mut probe = Probe {
+                    fail,
+                    error: Some(ErrorKind::NotFound.into()),
+                    ..Probe::default()
+                };
+                inspect_bundle(dir, 0, Some(&source), &mut probe).unwrap();
+                assert_eq!(probe.calls, expected);
+                assert_eq!(bytes(&dir.join(FIRST)), b"keep");
+                assert!(!dir.join(SECOND).try_exists().unwrap());
+            }
+        }
+
+        #[test]
+        fn empty_selection_needs_no_identity() {
+            let tmp = tempfile::tempdir().unwrap();
+            let dir = tmp.path();
+            fs::create_dir(dir.join(FIRST)).unwrap();
+            let source = File::create_new(dir.join("part-9.chk.tmp")).unwrap();
+            let mut probe = Probe::default();
+            inspect_bundle(dir, 0, Some(&source), &mut probe).unwrap();
+            assert_eq!(probe.calls, ["select:part-0009.chk.tmp"]);
+            assert!(dir.join(FIRST).is_dir());
+        }
+
+        #[test]
+        fn opened_file_controls_both_directions() {
+            for opened_inside in [true, false] {
+                let temp = tempfile::tempdir().unwrap();
+                let root = temp.path();
+                let dir = root.join(if opened_inside {
+                    "data.bin.chunks"
+                } else {
+                    "manifest.json.tmp.chunks"
+                });
+                fs::create_dir(&dir).unwrap();
+                let inside = dir.join("manifest.json.tmp");
+                let outside = root.join("data.bin");
+                fs::write(&inside, b"old").unwrap();
+                fs::write(&outside, b"new").unwrap();
+                let (given, opened) = if opened_inside {
+                    (&outside, &inside)
+                } else {
+                    (&inside, &outside)
+                };
+                let mut opens = 0;
+                let mut events = 0;
+                let result = split_file_with_io(
+                    given,
+                    root,
+                    MIN_CHUNK_SIZE,
+                    None,
+                    |_| events += 1,
+                    |path| {
+                        assert_eq!(path, given);
+                        opens += 1;
+                        File::open(opened)
+                    },
+                    File::metadata,
+                );
+                assert_eq!(opens, 1);
+                if opened_inside {
+                    assert_eq!(events, 0);
+                    let error = result.unwrap_err();
+                    assert_eq!(error.to_string(), format!("Invalid argument: {MESSAGE}"));
+                    assert!(matches!(error,ChunkerError::InvalidArgument(s) if s==MESSAGE));
+                    assert_eq!(bytes(&inside), b"old");
+                } else {
+                    assert_eq!(result.unwrap().bundle_path, dir);
+                    assert_eq!(events, 1);
+                    verify_bundle(&dir, None, |_| {}).unwrap();
+                    let dest = root.join("restored.bin");
+                    merge_bundle(&dir, Some(&dest), false, None, |_| {}).unwrap();
+                    assert_eq!(bytes(&dest), b"new");
+                }
+                assert_eq!(bytes(&outside), b"new");
+            }
+        }
+    }
+
     #[derive(Clone, Copy, PartialEq, Eq, Debug)]
     enum Fault {
         None,
@@ -1206,6 +1560,7 @@ mod tests {
             let token = self.token.clone();
             split_with_reader_and_limit(
                 reader,
+                None,
                 "file",
                 size,
                 4,
@@ -1883,6 +2238,7 @@ mod tests {
             let mut cleanups = 0;
             let err = split_with_reader_and_limit(
                 &mut reader,
+                None,
                 "file",
                 0,
                 4,
@@ -2111,7 +2467,10 @@ mod tests {
                 self.record("exclusive", path);
                 Disk.create_folder(path)
             }
-            fn bundle_entries(&mut self, path: &Path) -> io::Result<fs::ReadDir> {
+            fn bundle_entries(
+                &mut self,
+                path: &Path,
+            ) -> io::Result<impl Iterator<Item = io::Result<fs::DirEntry>>> {
                 self.record("members", path);
                 fs::read_dir(path)
             }
@@ -2176,6 +2535,7 @@ mod tests {
                 let mut progress = 0;
                 let err = split_with_reader_and_limit(
                     &mut ZeroIoPanicReader,
+                    None,
                     "trip.bin",
                     3,
                     3,
@@ -2363,6 +2723,7 @@ mod tests {
             let mut progress = 0;
             let err = split_with_reader_and_limit(
                 &mut ZeroIoPanicReader,
+                None,
                 "trip.bin",
                 3,
                 3,
@@ -2822,6 +3183,7 @@ mod tests {
 
         let result = split_with_reader_and_limit(
             &mut reader,
+            None,
             "zero_pre_save.bin",
             0,
             1024,
@@ -2894,6 +3256,7 @@ mod tests {
         let mut progress_over = 0usize;
         let err_res = split_with_reader_and_limit(
             &mut panic_reader,
+            None,
             "injected.bin",
             payload.len() as u64,
             400,
@@ -2923,6 +3286,7 @@ mod tests {
         let mut reader = Cursor::new(payload.clone());
         let summary = split_with_reader_and_limit(
             &mut reader,
+            None,
             "injected.bin",
             payload.len() as u64,
             400,

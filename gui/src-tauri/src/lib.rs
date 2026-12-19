@@ -383,6 +383,62 @@ mod merge_command {
         }
     }
 
+    #[test]
+    fn split_source_protection_releases_job_after_refusal() {
+        use std::fs;
+        use std::io::Read;
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let bundle = root.join("manifest.json.tmp.chunks");
+        let input = bundle.join("manifest.json.tmp");
+        let blocker = bundle.join("part-0000.chk.tmp");
+        fs::create_dir_all(&blocker).unwrap();
+        fs::write(&input, b"data").unwrap();
+        let send = command_session("run_split");
+        let split = |output: &std::path::Path| {
+            send(json!({
+                "inputPath": input, "outputDir": output, "chunkSizeMib": 1,
+                "onProgress": "__CHANNEL__:7"
+            }))
+        };
+        let (response, events) = split(root);
+        assert!(events.is_empty(), "{events:?}");
+        assert_eq!(
+            response,
+            Err(json!({
+                "code": "InvalidArgument", "path": null,
+                "message": "Invalid input: Split input is also a file managed by the output bundle. Choose a different output folder."
+            }))
+        );
+        assert!(blocker.is_dir());
+        assert_eq!(fs::read_dir(&bundle).unwrap().count(), 2);
+        let safe = root.join("safe");
+        let (response, events) = split(&safe);
+        let created = safe.join("manifest.json.tmp.chunks");
+        assert_eq!(
+            response,
+            Ok(json!({"bundle_path": created, "reused_chunks": 0}))
+        );
+        assert_eq!(
+            events,
+            [json!([7, 0, {"operation":"Split","current_chunk":0,
+                "total_chunks":1,"bytes_processed":4,"total_bytes":4}])]
+        );
+        chunker_core::verify_bundle(&created, None, |_| {}).unwrap();
+        let restored = root.join("restored.bin");
+        chunker_core::merge_bundle(&created, Some(&restored), false, None, |_| {}).unwrap();
+        for path in [input, restored] {
+            let mut data = Vec::new();
+            fs::File::open(path)
+                .unwrap()
+                .take(5)
+                .read_to_end(&mut data)
+                .unwrap();
+            assert_eq!(data, b"data");
+        }
+    }
+
     #[cfg(any(windows, unix))]
     #[test]
     fn non_text_parent_default_merge_and_controls() {

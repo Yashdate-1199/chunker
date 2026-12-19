@@ -96,6 +96,52 @@ fn folder_spelling_case(cwd: &Path, output: Option<&Path>) {
 }
 
 #[test]
+fn split_source_protection_before_blocked_write() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let bundle = root.join("part-0009.chk.tmp.chunks");
+    let input = bundle.join("part-0009.chk.tmp");
+    let blocker = bundle.join("part-0000.chk.tmp");
+    std::fs::create_dir_all(&blocker).unwrap();
+    std::fs::write(&input, b"only copy").unwrap();
+    let result = chunker_bin()
+        .arg("split")
+        .arg(&input)
+        .args(["--chunk-size", "1", "--output"])
+        .arg(root)
+        .output()
+        .unwrap();
+    assert_eq!(result.status.code(), Some(2), "{result:?}");
+    assert!(result.stdout.is_empty());
+    assert_eq!(
+        result.stderr,
+        b"error: Invalid argument: Split input is also a file managed by the output bundle. Choose a different output folder.\n"
+    );
+    assert!(blocker.is_dir());
+    assert_eq!(std::fs::read_dir(&bundle).unwrap().count(), 2);
+    assert_eq!(read_file_bytes(&input), b"only copy");
+
+    let result = chunker_bin()
+        .arg("split")
+        .arg(&input)
+        .args(["--chunk-size", "1"])
+        .output()
+        .unwrap();
+    let safe = bundle.join("part-0009.chk.tmp.chunks");
+    assert_eq!(result.status.code(), Some(0), "{result:?}");
+    assert!(result.stderr.is_empty());
+    assert_eq!(
+        result.stdout,
+        format!("Created bundle: {}\n", safe.display()).as_bytes()
+    );
+    chunker_core::verify_bundle(&safe, None, |_| {}).unwrap();
+    let restored = root.join("restored.bin");
+    chunker_core::merge_bundle(&safe, Some(&restored), false, None, |_| {}).unwrap();
+    assert_eq!(read_file_bytes(&restored), b"only copy");
+    assert_eq!(read_file_bytes(&input), b"only copy");
+}
+
+#[test]
 fn split_spelling_omitted_output() {
     let temp = tempfile::tempdir().unwrap();
     folder_spelling_case(temp.path(), None);

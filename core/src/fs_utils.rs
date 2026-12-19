@@ -101,6 +101,14 @@ where
     Ok(())
 }
 
+pub(crate) fn is_stale_tmp_name(name: &str) -> bool {
+    name == "manifest.json.tmp"
+        || name
+            .strip_suffix(".tmp")
+            .and_then(parse_canonical_chunk_index)
+            .is_some()
+}
+
 #[doc(hidden)]
 pub fn clean_stale_tmp_files_with_entries_unstable<I, M>(
     entries: I,
@@ -110,18 +118,7 @@ where
     I: IntoIterator<Item = std::io::Result<PathBuf>>,
     M: FnMut(&Path) -> std::io::Result<bool>,
 {
-    clean_matching_entries_with_selector(
-        entries,
-        |name| {
-            let is_stale_chunk = name
-                .strip_suffix(".tmp")
-                .and_then(parse_canonical_chunk_index)
-                .is_some();
-            let is_stale_manifest = name == "manifest.json.tmp";
-            is_stale_chunk || is_stale_manifest
-        },
-        inspect,
-    )
+    clean_matching_entries_with_selector(entries, is_stale_tmp_name, inspect)
 }
 
 #[doc(hidden)]
@@ -248,6 +245,26 @@ mod tests {
     fn cleanup_directory_like_reparse_point_is_refused_first() {
         assert_eq!(cleanup_action(0x410, false), CleanupAction::Refuse);
         assert_eq!(cleanup_action(0x1010, false), CleanupAction::Skip);
+    }
+
+    #[test]
+    fn source_protection_missing_at_approved_removal_continues() {
+        let tmp = tempfile::tempdir().unwrap();
+        let missing = tmp.path().join("manifest.json.tmp");
+        let next = tmp.path().join("part-0009.chk.tmp");
+        fs::write(&next, b"delete").unwrap();
+        let mut calls = Vec::new();
+        clean_stale_tmp_files_with_entries_unstable(
+            [Ok(missing.clone()), Ok(next.clone())],
+            |path| {
+                calls.push(path.to_owned());
+                // The recheck succeeded; simulate absence only at the real remove.
+                Ok(true)
+            },
+        )
+        .unwrap();
+        assert_eq!(calls, [missing, next.clone()]);
+        assert!(!next.try_exists().unwrap());
     }
 
     #[test]
