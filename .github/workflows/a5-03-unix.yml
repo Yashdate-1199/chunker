@@ -1,0 +1,179 @@
+name: A5-03 native Ctrl+C verification
+on:
+  push:
+    branches: [verify/a5-03-unix]
+permissions:
+  contents: read
+jobs:
+  interrupt:
+    name: Live SIGINT (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 12
+    env:
+      REV: 24ce1c8c72a53d8d4c0eef61e32617aec2dda036
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ env.REV }}
+          persist-credentials: false
+      - name: Build the unmodified merged CLI
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$REV"
+          test "$(git rev-parse HEAD:cli/src/signals.rs)" = dc67403094eac95189f191436e800db9c188e4bd
+          git log -1 --format=%H
+          rustup toolchain install 1.100.1 --profile minimal
+          rustc +1.100.1 -Vv
+          cargo +1.100.1 test --locked -p cli --bin chunker -- signals::
+          cargo +1.100.1 build --locked --release -p cli
+      - name: Hold Merge at a private FIFO and deliver two interrupts
+        timeout-minutes: 3
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -u - <<'PY'
+          import array, fcntl, hashlib, os, platform, re, signal, subprocess, tempfile, termios, time
+          from pathlib import Path
+
+          if not __debug__:
+              raise RuntimeError("Python assertions required")
+          exe = Path("target/release/chunker").resolve(strict=True)
+          digest = hashlib.sha256(exe.read_bytes()).hexdigest()
+          print(platform.platform(), os.environ["REV"], exe, digest)
+          first = b"\n[!] Cancellation requested. Cleaning up active temporary files... (Press Ctrl+C again to force exit)\n"
+          force = b"\n[!] Force exiting immediately.\n"
+          assert len(first) == 102
+          def pending(fd):
+              n = array.array("i", [0])
+              fcntl.ioctl(fd, termios.FIONREAD, n, True)
+              return n[0]
+
+          def capacity():
+              r, w = os.pipe()
+              try:
+                  os.set_blocking(w, False)
+                  count = 0
+                  while count < 2**22:
+                      try:
+                          count += os.write(w, b"x"*4096)
+                      except BlockingIOError:
+                          try:
+                              os.write(w, b"x")
+                          except BlockingIOError:
+                              assert count == pending(r) and count > len(first)
+                              return count
+                          raise AssertionError("unexpected remaining space")
+                  raise AssertionError("no finite pipe size")
+              finally:
+                  os.close(w)
+                  os.close(r)
+
+          def wait_until(test, what):
+              end = time.monotonic() + 8
+              while time.monotonic() < end:
+                  if test() and time.monotonic() < end:
+                      return
+                  time.sleep(.01)
+              raise TimeoutError(what)
+
+          def blocked_writer(p, folder):
+              if platform.system() == "Linux":
+                  for thread in Path(f"/proc/{p.pid}/task").iterdir():
+                      wait = (thread/"wchan").read_text().strip()
+                      call = (thread/"syscall").read_text().split()
+                      if "pipe_write" in wait or (len(call) >= 4 and call[0] in ["1","64"] and int(call[1],0)==2 and int(call[3],0)==102):
+                          print("blocked stderr writer", thread.name, wait)
+                          return True
+                  return False
+              # Observe the owned child's stack without consuming the error pipe.
+              trace = folder/"sample.txt"
+              subprocess.run(["/usr/bin/sample",str(p.pid),"1","10","-file",str(trace)],check=True,timeout=6)
+              stack = trace.read_text(errors="replace").split("Binary Images:")[0]
+              lines = [s.strip()[:180] for s in stack.splitlines() if re.search(r"\b_+write(?:_nocancel)?\b",s)]
+              print("blocked writer sample", lines[:3])
+              assert lines, "no blocked write observed"
+              return True
+
+          def run(folder, case, cap):
+              source = folder/"source.bin"
+              source.write_bytes(b"private fixture")
+              subprocess.run([exe,"split",source],cwd=folder,stdout=subprocess.DEVNULL,check=True,timeout=10)
+              bundle = folder/"source.bin.chunks"
+              chunk = bundle/"part-0000.chk"
+              chunk.rename(folder/"saved.chunk")
+              os.mkfifo(chunk,0o600)  # no writer, so opening the chunk holds the operation
+              dest = folder/"merged.bin"
+              tmp = folder/"merged.bin.tmp"
+              r,w = os.pipe()
+              fill = {"ordinary":0, "full":cap, "first-only":cap-len(first)}[case]
+              print(case, "capacity",cap,"filler",fill)
+              assert hashlib.sha256(exe.read_bytes()).hexdigest() == digest
+              os.set_blocking(w,False)
+              filler = b"x"*fill
+              assert os.write(w,filler)==fill and pending(r)==fill
+              if case=="full":
+                  try:
+                      os.write(w,b"x")
+                      raise AssertionError("pipe not full")
+                  except BlockingIOError:
+                      pass
+              os.set_blocking(w,True)
+              p = subprocess.Popen([exe,"merge",bundle,"--output",dest], cwd=folder,
+                                   stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=w,start_new_session=True)
+              os.close(w)
+              try:
+                  def held():
+                      assert p.poll() is None and os.getpgid(p.pid)==p.pid
+                      assert tmp.is_file() and chunk.is_fifo() and not dest.exists()
+                      return True
+                  def press(n):
+                      held()
+                      p.send_signal(signal.SIGINT)
+                      print("sent SIGINT",n,"to child",p.pid,"tmp present, destination absent")
+                  wait_until(tmp.is_file,"no temporary file")
+                  held()
+                  time.sleep(.2)
+                  press(1)
+                  if case=="full":
+                      wait_until(lambda: held() and blocked_writer(p,folder),"no blocked writer")
+                  else:
+                      wait_until(lambda: held() and pending(r)==fill+len(first),"first notice missing")
+                  print("First observed, unread bytes",pending(r))
+                  press(2)
+                  code = p.wait(timeout=4)
+                  print("exit before drain",code,"tmp",tmp.exists(),"destination",dest.exists())
+                  assert code==130 and tmp.is_file() and not dest.exists()
+                  os.set_blocking(r,False)
+                  os.set_blocking(p.stdout.fileno(),False)
+                  assert os.read(p.stdout.fileno(),1)==b""
+                  data = bytearray()
+                  limit = fill+len(first)+len(force)+1
+                  while len(data)<limit:
+                      block = os.read(r,limit-len(data))
+                      if not block:
+                          break
+                      data.extend(block)
+                  assert len(data)<limit and data[:fill]==filler
+                  suffix = bytes(data[fill:])
+                  assert (first+force).startswith(suffix)
+                  if case!="full":
+                      assert suffix.startswith(first)
+                  print("PASS",case,"suffix bytes",len(suffix),"empty stdout, intact filler")
+              finally:
+                  if p.poll() is None:
+                      p.kill()
+                      p.wait(timeout=3)
+                  p.stdout.close()
+                  os.close(r)
+
+          for case in ("ordinary","first-only","full"):
+              with tempfile.TemporaryDirectory() as directory:
+                  run(Path(directory).resolve(),case,capacity())
+          assert hashlib.sha256(exe.read_bytes()).hexdigest()==digest
+          print("All three native Merge cases passed")
+          PY
