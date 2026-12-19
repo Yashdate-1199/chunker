@@ -94,9 +94,13 @@ jobs:
               trace = folder/"sample.txt"
               subprocess.run(["/usr/bin/sample",str(p.pid),"1","10","-file",str(trace)],check=True,timeout=6)
               stack = trace.read_text(errors="replace").split("Binary Images:")[0]
-              lines = [s.strip()[:180] for s in stack.splitlines() if re.search(r"\b_+write(?:_nocancel)?\b",s)]
+              frames = [s.strip()[:240] for s in stack.splitlines() if "libsystem_kernel" in s or "write" in s.lower()]
+              print("sample frames", *frames[:18], sep="\n")
+              lines = [s for s in frames if "libsystem_kernel" in s and re.search(r"\b_*write(?:_nocancel)?\b",s)]
               print("blocked writer sample", lines[:3])
-              assert lines, "no blocked write observed"
+              if not lines:
+                  print(stack[:5000])
+                  raise AssertionError("no blocked write observed")
               return True
 
           def run(folder, case, cap):
