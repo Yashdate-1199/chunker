@@ -85,6 +85,299 @@ mod folder_spelling {
             .collect()
     }
 
+    mod source_protection {
+        use super::*;
+
+        const MESSAGE: &str = "Split input is also a file managed by the output bundle. Choose a different output folder.";
+
+        pub(super) fn refuse(root: &Path, input: &Path, output: &Path) {
+            let before = snapshot(root);
+            let mut events = Vec::new();
+            let result = split_file(input, output, MIN_CHUNK_SIZE, None, |e| events.push(e));
+            let unchanged = before == snapshot(root);
+            assert!(
+                unchanged && events.is_empty(),
+                "input={input:?} intact={} unchanged={unchanged} events={events:?} result={result:?}",
+                input.try_exists().unwrap()
+            );
+            let error = result.unwrap_err();
+            assert_eq!(error.to_string(), format!("Invalid argument: {MESSAGE}"));
+            assert!(matches!(error, ChunkerError::InvalidArgument(text) if text == MESSAGE));
+        }
+
+        fn direct(name: &str, size: usize, blocked: bool) {
+            let tmp = common::make_temp_dir();
+            let root = tmp.path();
+            let bundle = root.join(format!("{name}.chunks"));
+            fs::create_dir(&bundle).unwrap();
+            let input = bundle.join(name);
+            fs::write(&input, vec![9; size]).unwrap();
+            if blocked {
+                fs::create_dir(bundle.join("part-0000.chk.tmp")).unwrap();
+            }
+            refuse(root, &input, root);
+        }
+
+        #[test]
+        fn manifest_temp_before_blocked_write() {
+            direct("manifest.json.tmp", 73, true);
+        }
+
+        #[test]
+        fn unused_chunk_temp_before_blocked_write() {
+            direct("part-0009.chk.tmp", 73, true);
+        }
+
+        #[test]
+        fn malformed_manifest() {
+            direct("manifest.json", 73, false);
+        }
+
+        #[test]
+        fn first_chunk_replacement() {
+            direct("part-0000.chk", BUFFER_SIZE + 37, false);
+        }
+
+        #[test]
+        fn surplus_chunk() {
+            direct("part-0001.chk", 73, false);
+        }
+
+        #[test]
+        fn zero_length_beyond_gap() {
+            direct("part-10000.chk", 0, false);
+        }
+
+        #[test]
+        fn reusable_chunk() {
+            direct("part-0000.chk", 73, false);
+        }
+
+        #[test]
+        fn verified_bundle_with_hard_linked_stale_temp() {
+            let tmp = common::make_temp_dir();
+            let root = tmp.path();
+            let input = root.join("data.bin");
+            fs::write(&input, b"original").unwrap();
+            let bundle = split_file(&input, root, MIN_CHUNK_SIZE, None, |_| {})
+                .unwrap()
+                .bundle_path;
+            let stale = bundle.join("part-10000.chk.tmp");
+            fs::hard_link(&input, &stale).unwrap();
+            verify_bundle(&bundle, None, |_| {}).unwrap();
+            refuse(root, &input, root);
+            verify_bundle(&bundle, None, |_| {}).unwrap();
+        }
+
+        #[test]
+        fn cancelled_and_structurally_invalid_before_overlap() {
+            let tmp = common::make_temp_dir();
+            let root = tmp.path();
+            let dir = root.join("manifest.json.chunks");
+            let bad = dir.join("part-0009.chk");
+            fs::create_dir_all(&bad).unwrap();
+            let input = dir.join("manifest.json");
+            fs::write(&input, b"original").unwrap();
+            fs::write(dir.join("manifest.json.tmp"), b"keep").unwrap();
+            let before = snapshot(root);
+            let token = Arc::new(AtomicBool::new(true));
+            let attempt = || {
+                split_file(&input, root, MIN_CHUNK_SIZE, Some(&token), |_| {
+                    panic!("progress")
+                })
+                .unwrap_err()
+            };
+            assert_cancelled(attempt());
+            token.store(false, Ordering::Relaxed);
+            let err = attempt();
+            assert_eq!(
+                err.to_string(),
+                format!(
+                    "I/O error: Split bundle member must be a regular file: {}",
+                    bad.display()
+                )
+            );
+            assert!(matches!(err, ChunkerError::Io(e) if e.kind()==ErrorKind::InvalidData));
+            assert_eq!(before, snapshot(root));
+        }
+
+        #[test]
+        fn unrelated_blocked_write_keeps_source() {
+            let tmp = common::make_temp_dir();
+            let root = tmp.path();
+            let input = root.join("data.bin");
+            let blocker = root.join("data.bin.chunks/part-0000.chk.tmp");
+            fs::create_dir_all(&blocker).unwrap();
+            fs::write(&input, b"safe").unwrap();
+            let native = fs::File::create_new(&blocker).unwrap_err();
+            let before = snapshot(root);
+            let error =
+                split_file(&input, root, MIN_CHUNK_SIZE, None, |_| panic!("progress")).unwrap_err();
+            let inner = if native.kind() == ErrorKind::AlreadyExists {
+                format!(
+                    "Temporary file already exists: {}. If it is a leftover from an earlier run, remove it and retry.",
+                    blocker.display()
+                )
+            } else {
+                native.to_string()
+            };
+            assert_eq!(error.to_string(), format!("I/O error: {inner}"));
+            assert!(matches!(error,ChunkerError::Io(e) if e.kind()==native.kind()));
+            assert_eq!(before, snapshot(root));
+        }
+
+        fn round_trip(input: &Path, output: &Path, reused: usize) {
+            let expected = read_file_content(input);
+            let summary = split_file(input, output, MIN_CHUNK_SIZE, None, |_| {}).unwrap();
+            assert_eq!(summary.reused_chunks, reused);
+            verify_bundle(&summary.bundle_path, None, |_| {}).unwrap();
+            let restore = common::make_temp_dir();
+            let dest = restore.path().join("restored.bin");
+            merge_bundle(&summary.bundle_path, Some(&dest), false, None, |_| {}).unwrap();
+            assert_eq!(read_file_content(&dest), expected);
+            assert_eq!(read_file_content(input), expected);
+        }
+
+        #[test]
+        fn distinct_files_and_lookalikes_resume_and_replace() {
+            let tmp = common::make_temp_dir();
+            let root = tmp.path();
+            let dir = root.join("part-9.chk.tmp.chunks");
+            fs::create_dir(&dir).unwrap();
+            let input = dir.join("part-9.chk.tmp");
+            fs::write(&input, b"same").unwrap();
+            fs::write(dir.join("manifest.json.tmp"), b"same").unwrap();
+            fs::write(dir.join("part-0000.chk"), b"same").unwrap();
+            round_trip(&input, root, 1);
+            fs::write(&input, b"next").unwrap();
+            round_trip(&input, root, 0);
+            round_trip(&input, root, 1);
+        }
+
+        #[test]
+        fn managed_names_are_safe_in_other_outputs() {
+            for name in [
+                "manifest.json.tmp",
+                "part-0009.chk.tmp",
+                "manifest.json",
+                "part-0000.chk",
+                "part-0001.chk",
+            ] {
+                let tmp = common::make_temp_dir();
+                let input = tmp.path().join(name);
+                fs::write(&input, b"data").unwrap();
+                round_trip(&input, tmp.path(), 0);
+                round_trip(&input, &tmp.path().join("other"), 0);
+            }
+        }
+
+        #[cfg(any(windows, unix))]
+        #[test]
+        fn linked_source_and_unrelated_links() {
+            let tmp = common::make_temp_dir();
+            let root = tmp.path();
+            let dir = root.join("data.bin.chunks");
+            fs::create_dir(&dir).unwrap();
+            let target = dir.join("manifest.json.tmp");
+            fs::write(&target, b"original").unwrap();
+            let input = root.join("data.bin");
+            if !link(&target, &input, false) {
+                return;
+            }
+            assert_eq!(
+                fs::canonicalize(&input).unwrap(),
+                fs::canonicalize(&target).unwrap()
+            );
+            refuse(root, &input, chunker_core::safe_parent(&input));
+            let safe = root.join("safe");
+            let other = safe.join("data.bin.chunks");
+            fs::create_dir_all(&other).unwrap();
+            let ignored = other.join("part-0009.chk.tmp");
+            assert!(link(&target, &ignored, false));
+            let old = fs::read_link(&ignored).unwrap();
+            round_trip(&input, &safe, 0);
+            assert_eq!(fs::read_link(ignored).unwrap(), old);
+        }
+
+        #[cfg(any(windows, unix))]
+        #[test]
+        fn linked_parent_and_hard_link_to_member() {
+            let tmp = common::make_temp_dir();
+            let root = tmp.path();
+            let parent = root.join("out");
+            let dir = parent.join("data.bin.chunks");
+            fs::create_dir_all(&dir).unwrap();
+            let input = root.join("data.bin");
+            fs::write(&input, b"data").unwrap();
+            fs::hard_link(&input, dir.join("part-0000.chk")).unwrap();
+            refuse(root, &input, &parent);
+            let alias = root.join("alias");
+            if !link(&parent, &alias, true) {
+                return;
+            }
+            assert_eq!(
+                fs::canonicalize(&alias).unwrap(),
+                fs::canonicalize(&parent).unwrap()
+            );
+            refuse(root, &input, &alias);
+        }
+
+        #[test]
+        #[cfg(windows)]
+        fn windows_short_alias() {
+            let tmp = common::make_temp_dir();
+            let root = tmp.path();
+            let dir = root.join("MANIFE~1.TMP.chunks");
+            fs::create_dir(&dir).unwrap();
+            let input = dir.join("MANIFE~1.TMP");
+            let target = dir.join("manifest.json.tmp");
+            fs::write(&target, b"only file").unwrap();
+            if !input.try_exists().unwrap() {
+                writeln!(
+                    io::stderr(),
+                    "Short alias MANIFE~1.TMP unavailable on fixture volume"
+                )
+                .unwrap();
+                return;
+            }
+            assert_eq!(
+                fs::canonicalize(&input).unwrap(),
+                fs::canonicalize(&target).unwrap()
+            );
+            assert_eq!(read_file_content(&input), b"only file");
+            fs::create_dir(dir.join("part-0000.chk.tmp")).unwrap();
+            refuse(root, &input, root);
+            writeln!(
+                io::stderr(),
+                "Short alias MANIFE~1.TMP verified and refused"
+            )
+            .unwrap();
+        }
+
+        #[test]
+        fn actual_case_alias() {
+            let tmp = common::make_temp_dir();
+            let root = tmp.path();
+            let dir = root.join("MANIFEST.JSON.TMP.chunks");
+            fs::create_dir(&dir).unwrap();
+            let input = dir.join("MANIFEST.JSON.TMP");
+            let target = dir.join("manifest.json.tmp");
+            fs::write(&target, b"case").unwrap();
+            if input.try_exists().unwrap() {
+                assert_eq!(read_file_content(&input), b"case");
+                refuse(root, &input, root);
+            } else {
+                writeln!(
+                    io::stderr(),
+                    "Case alias unavailable; testing distinct spellings"
+                )
+                .unwrap();
+                fs::write(&input, b"distinct").unwrap();
+                round_trip(&input, root, 0);
+            }
+        }
+    }
+
     #[cfg(windows)]
     mod drive_relative {
         use super::*;
@@ -164,6 +457,21 @@ mod folder_spelling {
                 text.contains(&format!("test {test} ... ok"))
                     && text.contains("1 passed; 0 failed"),
                 "{text}"
+            );
+        }
+
+        #[test]
+        fn source_protection_drive_alias() {
+            isolated(
+                "source_protection_drive_alias",
+                "data.bin",
+                b"original",
+                |root, drive| {
+                    let dir = root.join("data.bin.chunks");
+                    fs::create_dir(&dir).unwrap();
+                    fs::hard_link(root.join("data.bin"), dir.join("manifest.json.tmp")).unwrap();
+                    source_protection::refuse(root, Path::new(&format!("{drive}:data.bin")), root);
+                },
             );
         }
 
