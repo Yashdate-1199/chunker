@@ -25,6 +25,7 @@ jobs:
           - macos-latest
     steps:
       - name: Checkout repository
+        id: checkout
         uses: actions/checkout@v6
 
       - name: Install pinned Rust toolchain
@@ -127,3 +128,48 @@ jobs:
                   print(error, file=sys.stderr)
           sys.exit(run.returncode or int(bool(errors)))
           PY
+
+      - name: Set up Node for UI tests
+        id: ui_node
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        timeout-minutes: 5
+        uses: actions/setup-node@v6
+        with:
+          node-version: '22.x'
+          package-manager-cache: false
+
+      - name: Test desktop UI
+        if: ${{ !cancelled() && steps.ui_node.outcome == 'success' }}
+        timeout-minutes: 5
+        shell: bash
+        run: |
+          set -euo pipefail
+          node --version
+          node -e "if (Number(process.versions.node.split('.')[0]) !== 22) { console.error('Expected Node 22.x'); process.exit(1); }"
+          node --test --test-reporter=tap gui/ui/app.test.mjs | awk '
+          { sub(/\r$/, ""); print }
+          /^ok [1-9][0-9]* - parsePositiveSafeIntegerMib rejects invalid strings without rounding and accepts 500$/ { seen++ }
+          END { if (seen != 1) { print "Missing or duplicate passing reference test" > "/dev/stderr"; exit 1 } }
+          '
+
+      - name: Set up Python for version tests
+        id: version_python
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        timeout-minutes: 5
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+
+      - name: Test desktop version validation
+        if: ${{ !cancelled() && steps.version_python.outcome == 'success' }}
+        timeout-minutes: 5
+        shell: bash
+        run: |
+          set -euo pipefail
+          python --version
+          python -c 'import sys; sys.exit("Expected Python 3.12" if sys.version_info[:2] != (3, 12) else 0)'
+          python scripts/test-desktop-version.py -v 2>&1 | awk '
+          { sub(/\r$/, ""); print }
+          $0 == "test_mismatch_reports_both_inputs (__main__.DesktopVersion.test_mismatch_reports_both_inputs) ... ok" { seen++ }
+          END { if (seen != 1) { print "Missing or duplicate passing reference test" > "/dev/stderr"; exit 1 } }
+          '
