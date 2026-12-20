@@ -11,7 +11,7 @@ pub fn parse_chunk_size(s: &str) -> Result<u64, String> {
 }
 
 #[derive(Parser, Debug)]
-#[command(name = "chunker", about = "Large file chunker and merger")]
+#[command(name = "chunker", version, about = "Large file chunker and merger")]
 pub struct Cli {
     #[command(subcommand)]
     pub command: Commands,

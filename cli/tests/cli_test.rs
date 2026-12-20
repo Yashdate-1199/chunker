@@ -7,6 +7,56 @@ fn chunker_bin() -> Command {
     Command::new(env!("CARGO_BIN_EXE_chunker"))
 }
 
+fn assert_version(flag: &str) {
+    let result = chunker_bin().arg(flag).output().unwrap();
+    assert_eq!(result.status.code(), Some(0), "{result:?}");
+    assert!(result.stderr.is_empty(), "{result:?}");
+    let expected = format!("chunker {}\n", env!("CARGO_PKG_VERSION"));
+    assert_eq!(result.stdout, expected.as_bytes());
+}
+
+#[test]
+fn root_long_version() {
+    assert_version("--version");
+}
+
+#[test]
+fn root_short_version() {
+    assert_version("-V");
+}
+
+#[test]
+fn root_help_lists_version_and_commands() {
+    let result = chunker_bin().arg("--help").output().unwrap();
+    assert_eq!(result.status.code(), Some(0), "{result:?}");
+    assert!(result.stderr.is_empty(), "{result:?}");
+    let help = String::from_utf8(result.stdout).unwrap();
+    assert!(help.contains("-V, --version"), "{help}");
+    for command in ["split", "merge", "verify"] {
+        assert!(
+            help.lines()
+                .any(|line| line.split_whitespace().next() == Some(command)),
+            "{help}"
+        );
+    }
+}
+
+#[test]
+fn root_missing_command_is_usage_error() {
+    let result = chunker_bin().output().unwrap();
+    assert_eq!(result.status.code(), Some(2), "{result:?}");
+    assert!(result.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("Usage:"));
+}
+
+#[test]
+fn root_unknown_option_is_usage_error() {
+    let result = chunker_bin().arg("--unrelated-option").output().unwrap();
+    assert_eq!(result.status.code(), Some(2), "{result:?}");
+    assert!(result.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("--unrelated-option"));
+}
+
 fn read_file_bytes(path: &Path) -> Vec<u8> {
     let mut file = File::open(path).expect("failed to open file");
     let mut data = Vec::new();
