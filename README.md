@@ -2,7 +2,7 @@
 
 **Split large files into smaller parts, verify them, and put them back together.** Chunker is an open-source desktop app and CLI. It creates a `.chunks` folder with the parts and a manifest. Verify and Merge check each chunk and the whole file against the manifest’s BLAKE3 hashes.
 
-**[Download Chunker v0.2.0](https://github.com/Yashdate-1199/chunker/releases/tag/v0.2.0)** · [Desktop quick start](#try-the-desktop-app) · [CLI quick start](#cli-quick-start)
+**[Download Chunker](https://github.com/Yashdate-1199/chunker/releases/latest)** · [Desktop quick start](#try-the-desktop-app) · [CLI quick start](#cli-quick-start)
 
 ![Chunker on Windows showing a completed split with four of four chunks and a 1 MiB chunk size](assets/screenshots/chunker-split-multichunk-windows.png)
 
@@ -22,16 +22,16 @@ Chunker streams file data with 1 MiB I/O buffers. Manifest memory grows with the
 
 ## Downloads
 
-The [v0.2.0 release page](https://github.com/Yashdate-1199/chunker/releases/tag/v0.2.0) has the desktop installers, `SHA256SUMS`, and installation steps.
+The [latest release page](https://github.com/Yashdate-1199/chunker/releases/latest) has the desktop installers, `SHA256SUMS`, and installation steps.
 
 | Platform | Installer |
 | --- | --- |
-| Windows x64 | `Chunker_0.2.0_x64-setup.exe` |
-| Ubuntu x86-64 | `Chunker_0.2.0_amd64.deb` |
-| Linux x86-64 | `Chunker_0.2.0_amd64.AppImage` |
-| macOS Apple Silicon | `Chunker_0.2.0_aarch64.dmg` |
+| Windows x64 | NSIS setup (.exe) |
+| Ubuntu x86-64 | Debian package (.deb) |
+| Linux x86-64 | AppImage |
+| macOS Apple Silicon | Disk image (.dmg) |
 
-The desktop packages are **unsigned**. Verify your download against `SHA256SUMS`. The Apple Silicon DMG is **unnotarized and has not been smoke-tested on a Mac**.
+Check your download against `SHA256SUMS` on the release page. The v0.2.0 packages are **unsigned**. The v0.2.0 Apple Silicon DMG is **unnotarized** and has yet to be tested on a Mac.
 
 ## Try the desktop app
 
@@ -90,11 +90,11 @@ The release build writes `target\release\chunker.exe` on Windows or `target/rele
 
 ## File handling and limits
 
-- **Split keeps the original.** Rerun the same split after an interruption to reuse the consecutive chunks that still match the source.
+- **Keep the source file outside the generated `<filename>.chunks` folder.** If you select a symbolic link, also check that the file it points to is outside that folder. Split can remove or replace files it manages there. The published v0.2.0 app lacks the overlap check in the current source code. If unsure, choose a fresh output folder. Rerun the same split after an interruption to reuse the consecutive chunks that still match the source.
 - **Verify is read-only.** It checks the manifest, chunk lengths, and BLAKE3 hashes.
 - **Merge verifies before publishing.** It writes to a temporary file and renames it after verification. Replacing an existing destination requires explicit overwrite consent in the desktop app or `--force` in the CLI.
 
-[File-handling guarantees and limitations](docs/LIMITATIONS.md) · [Cross-platform CI results](https://github.com/Yashdate-1199/chunker/actions/runs/48407250628) · [Verification evidence](docs/superpowers/EVIDENCE.md)
+[File-handling guarantees and limitations](docs/LIMITATIONS.md) · [Tests and verification](docs/VERIFICATION.md)
 
 ## License
 
